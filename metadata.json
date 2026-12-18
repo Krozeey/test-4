@@ -1,0 +1,6 @@
+{
+  "name": "Realm of Pixelmancers",
+  "description": "A top-down 2D pixel-art bullet-hell roguelike inspired by Realm of the Mad God, featuring procedural sprites, Web Audio chiptune SFX, permadeath, and multi-biome loot hunting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

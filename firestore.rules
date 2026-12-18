@@ -1,0 +1,202 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny everything outside explicitly defined paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == 'BCnflqje44MjitVR5S3Yx2fUcN13' ||
+        (request.auth.token != null && request.auth.token.admin == true)
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128;
+    }
+
+    // Startup connection probe
+    match /test/connection {
+      allow read: if isSignedIn();
+    }
+
+    // User account profiles
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if false;
+      allow create, update: if (isOwner(userId) || isAdmin()) && isValidId(userId);
+      allow delete: if false;
+
+      // Characters
+      match /characters/{characterId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create, update, delete: if (isOwner(userId) || isAdmin()) && isValidId(characterId);
+      }
+
+      // Friends
+      match /friends/{friendId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create, update, delete: if isSignedIn() && (request.auth.uid == userId || request.auth.uid == friendId || isAdmin());
+      }
+
+      // Blocked users
+      match /blocked/{blockedId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create, update, delete: if isOwner(userId) || isAdmin();
+      }
+    }
+
+    // Player directory lookup
+    match /playerDirectory/{usernameKey} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // Social directory and settings
+    match /socialDirectory/{targetUid} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isSignedIn() && (targetUid == request.auth.uid || request.resource.data.uid == request.auth.uid || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    match /socialSettings/{uid} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isOwner(uid) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Friend requests
+    match /friendRequests/{requestId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.fromUid == request.auth.uid;
+      allow update, delete: if isSignedIn() && (
+        request.auth.uid in resource.data.participants ||
+        resource.data.fromUid == request.auth.uid ||
+        resource.data.toUid == request.auth.uid ||
+        isAdmin()
+      );
+    }
+
+    // Auctions
+    match /auctions/{auctionId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.sellerId == request.auth.uid;
+      allow update: if isSignedIn();
+      allow delete: if isSignedIn() && (resource.data.sellerId == request.auth.uid || isAdmin());
+    }
+
+    // Auction refunds
+    match /auctionRefunds/{refundId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn();
+      allow update: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        request.resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow delete: if false;
+    }
+
+    // Multiplayer room presence
+    match /rooms/{roomId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isSignedIn();
+      allow delete: if isAdmin();
+    }
+
+    // Global and trade chat messages
+    match /chatMessages/{msgId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.senderUid == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    // Private whispers
+    match /whispers/{whisperId} {
+      allow get, list: if isSignedIn() && (
+        request.auth.uid in resource.data.participants ||
+        resource.data.fromUid == request.auth.uid ||
+        resource.data.toUid == request.auth.uid ||
+        resource.data.senderUid == request.auth.uid ||
+        resource.data.targetUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() && isValidId(whisperId) &&
+        request.resource.data.fromUid == request.auth.uid &&
+        request.resource.data.senderUid == request.auth.uid &&
+        request.resource.data.toUid is string &&
+        request.resource.data.toUid.size() >= 1 &&
+        request.resource.data.toUid.size() <= 128 &&
+        request.resource.data.targetUid == request.resource.data.toUid &&
+        request.resource.data.fromUid != request.resource.data.toUid &&
+        request.resource.data.participants is list &&
+        request.resource.data.participants.size() == 2 &&
+        request.auth.uid in request.resource.data.participants &&
+        request.resource.data.toUid in request.resource.data.participants &&
+        request.resource.data.text is string &&
+        request.resource.data.text.size() >= 1 &&
+        request.resource.data.text.size() <= 240;
+      allow update, delete: if false;
+    }
+
+    // Real-time peer trade negotiations
+    match /trades/{tradeId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.fromUid == request.auth.uid;
+      allow update: if isSignedIn() && (
+        resource.data.fromUid == request.auth.uid ||
+        resource.data.toUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Parties and Raids
+    match /groups/{groupId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.leaderUid == request.auth.uid;
+      allow update: if isSignedIn();
+      allow delete: if isSignedIn() && (resource.data.leaderUid == request.auth.uid || isAdmin());
+
+      match /messages/{messageId} {
+        allow get, list: if isSignedIn();
+        allow create: if isSignedIn() && request.resource.data.senderUid == request.auth.uid;
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // Group / Party invites
+    match /groupInvites/{inviteId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.fromUid == request.auth.uid;
+      allow update, delete: if isSignedIn() && (
+        resource.data.fromUid == request.auth.uid ||
+        resource.data.toUid == request.auth.uid ||
+        isAdmin()
+      );
+    }
+
+    // Hall of Legends leaderboard
+    match /leaderboard/{entryId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow update: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        request.resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow delete: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+    }
+  }
+}

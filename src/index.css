@@ -1,0 +1,138 @@
+@import "tailwindcss";
+
+@layer base {
+  html, body, #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #0b0d12;
+    color: #f3f4f6;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+    user-select: none;
+  }
+}
+
+.pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+@keyframes rarePulseR {
+  0%, 100% {
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.55), inset 0 0 8px rgba(52, 211, 153, 0.22);
+    border-color: rgba(52, 211, 153, 0.9);
+  }
+  50% {
+    box-shadow: 0 0 15px rgba(52, 211, 153, 0.85), inset 0 0 12px rgba(52, 211, 153, 0.36);
+    border-color: rgba(167, 243, 208, 1);
+  }
+}
+
+@keyframes rarePulseUR {
+  0%, 100% {
+    box-shadow: 0 0 9px rgba(34, 211, 238, 0.6), inset 0 0 9px rgba(34, 211, 238, 0.25);
+    border-color: rgba(34, 211, 238, 0.92);
+  }
+  50% {
+    box-shadow: 0 0 16px rgba(56, 189, 248, 0.92), inset 0 0 14px rgba(103, 232, 249, 0.42);
+    border-color: rgba(186, 230, 253, 1);
+  }
+}
+
+@keyframes rarePulseMR {
+  0%, 100% {
+    box-shadow: 0 0 10px rgba(232, 121, 249, 0.68), inset 0 0 10px rgba(217, 70, 239, 0.28);
+    border-color: rgba(232, 121, 249, 0.95);
+  }
+  50% {
+    box-shadow: 0 0 18px rgba(244, 114, 182, 0.98), inset 0 0 15px rgba(240, 171, 252, 0.48);
+    border-color: rgba(253, 244, 255, 1);
+  }
+}
+
+@keyframes rarePulseG {
+  0%, 100% {
+    box-shadow: 0 0 12px rgba(250, 204, 21, 0.8), inset 0 0 12px rgba(251, 191, 36, 0.36);
+    border-color: rgba(250, 204, 21, 1);
+  }
+  50% {
+    box-shadow: 0 0 22px rgba(254, 240, 138, 1), inset 0 0 18px rgba(253, 224, 71, 0.56);
+    border-color: rgba(255, 255, 255, 1);
+  }
+}
+
+@keyframes rareShimmerSweep {
+  0% {
+    transform: translateX(-140%) rotate(25deg);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.48;
+  }
+  55% {
+    transform: translateX(160%) rotate(25deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translateX(160%) rotate(25deg);
+    opacity: 0;
+  }
+}
+
+.rare-glow-r,
+.rare-glow-ur,
+.rare-glow-mr,
+.rare-glow-g {
+  position: relative;
+  overflow: hidden;
+}
+
+.rare-glow-r::after,
+.rare-glow-ur::after,
+.rare-glow-mr::after,
+.rare-glow-g::after {
+  content: "";
+  position: absolute;
+  inset: -40%;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.38), transparent);
+  pointer-events: none;
+  animation: rareShimmerSweep 3.2s ease-in-out infinite;
+}
+
+.rare-glow-r {
+  background-color: rgba(6, 78, 59, 0.42) !important;
+  animation: rarePulseR 2.3s ease-in-out infinite;
+}
+
+.rare-glow-ur {
+  background-color: rgba(8, 51, 68, 0.48) !important;
+  animation: rarePulseUR 2.1s ease-in-out infinite;
+}
+
+.rare-glow-mr {
+  background-color: rgba(74, 4, 78, 0.5) !important;
+  animation: rarePulseMR 1.9s ease-in-out infinite;
+}
+
+.rare-glow-g {
+  background-color: rgba(113, 63, 18, 0.56) !important;
+  animation: rarePulseG 1.6s ease-in-out infinite;
+}
+
+/* Custom thin dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #0e1017;
+}
+::-webkit-scrollbar-thumb {
+  background: #2b3142;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #404861;
+}

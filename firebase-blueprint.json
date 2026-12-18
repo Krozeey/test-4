@@ -1,0 +1,613 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated player account profile, gold balance, vault storage, and personal housing state.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user ID of the account owner."
+        },
+        "email": {
+          "type": "string",
+          "description": "Account email address."
+        },
+        "bestFame": {
+          "type": "number",
+          "description": "Highest fame score achieved across all characters."
+        },
+        "lastUsername": {
+          "type": "string",
+          "description": "Most recently chosen in-game character name."
+        },
+        "gold": {
+          "type": "number",
+          "description": "Account-wide gold currency balance."
+        },
+        "vaultSlotsUnlocked": {
+          "type": "number",
+          "description": "Number of unlocked vault slots (6 starter, max 10)."
+        },
+        "vaultItems": {
+          "type": "array",
+          "items": { "type": ["string", "null"] },
+          "description": "Fixed 10-slot account vault item ID array."
+        },
+        "housingTier": {
+          "type": "number",
+          "description": "Current personal housing upgrade tier (1 starter, max 5)."
+        },
+        "housingChest": {
+          "type": "array",
+          "items": { "type": ["string", "null"] },
+          "description": "Fixed 16-slot personal housing chest item ID array."
+        },
+        "housingUpgradeTargetTier": {
+          "type": "number",
+          "description": "Target housing tier currently under construction (0 when idle)."
+        },
+        "housingUpgradeCompletesAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when housing construction completes (0 when idle)."
+        },
+        "materials": {
+          "type": "object",
+          "description": "Account crafting and gathering material satchel."
+        },
+        "professions": {
+          "type": "object",
+          "description": "Account gathering and crafting profession progress across mining, woodcutting, enchanting, smithing, and fishing (unlocked, tier, level, xp, unlockedRecipes)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "bestFame",
+        "lastUsername",
+        "gold",
+        "vaultSlotsUnlocked",
+        "vaultItems",
+        "housingTier",
+        "housingChest",
+        "housingUpgradeTargetTier",
+        "housingUpgradeCompletesAtMs",
+        "materials",
+        "professions",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CharacterRecord": {
+      "title": "CharacterRecord",
+      "description": "A saved permadeath hero slot belonging to a player (max 6 slots per user).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "username": { "type": "string" },
+        "classId": {
+          "type": "string",
+          "enum": ["wizard", "archer", "knight", "priest", "rogue", "necromancer"]
+        },
+        "level": { "type": "number" },
+        "xp": { "type": "number" },
+        "totalXp": { "type": "number" },
+        "fame": { "type": "number" },
+        "kills": { "type": "number" },
+        "godKills": { "type": "number" },
+        "highestZone": {
+          "type": "string",
+          "enum": ["TUTORIAL", "NEXUS", "BEACH", "LOWLANDS", "HIGHLANDS", "GODLANDS"]
+        },
+        "timeAlive": { "type": "number" },
+        "tutorialCleared": { "type": "boolean" },
+        "baseStats": {
+          "type": "object",
+          "properties": {
+            "maxHp": { "type": "number" },
+            "maxMp": { "type": "number" },
+            "att": { "type": "number" },
+            "def": { "type": "number" },
+            "spd": { "type": "number" },
+            "dex": { "type": "number" },
+            "vit": { "type": "number" },
+            "wis": { "type": "number" }
+          },
+          "required": ["maxHp", "maxMp", "att", "def", "spd", "dex", "vit", "wis"]
+        },
+        "equipmentIds": {
+          "type": "object",
+          "properties": {
+            "weapon": { "type": ["string", "null"] },
+            "ability": { "type": ["string", "null"] },
+            "armor": { "type": ["string", "null"] },
+            "neck": { "type": ["string", "null"] },
+            "ring": { "type": ["string", "null"] }
+          },
+          "required": ["weapon", "ability", "armor", "ring"]
+        },
+        "inventoryIds": {
+          "type": "array",
+          "items": { "type": ["string", "null"] }
+        },
+        "hpPotions": { "type": "number" },
+        "mpPotions": { "type": "number" },
+        "famePenalty": { "type": "number" },
+        "prestiged": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "username",
+        "classId",
+        "level",
+        "xp",
+        "totalXp",
+        "fame",
+        "kills",
+        "godKills",
+        "highestZone",
+        "timeAlive",
+        "tutorialCleared",
+        "baseStats",
+        "equipmentIds",
+        "inventoryIds",
+        "hpPotions",
+        "mpPotions",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuctionListing": {
+      "title": "AuctionListing",
+      "description": "A cross-player marketplace listing in the Grand Auction House.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "sellerId": { "type": "string" },
+        "sellerName": { "type": "string" },
+        "itemId": { "type": "string" },
+        "itemName": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["weapon", "ability", "armor", "neck", "ring", "consumable"]
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["T0", "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "R", "UR", "MR", "G", "UT", "KEY", "POT"]
+        },
+        "usableClasses": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "startingBid": { "type": "number" },
+        "currentBid": { "type": "number" },
+        "buyoutPrice": { "type": ["number", "null"] },
+        "highestBidderId": { "type": ["string", "null"] },
+        "highestBidderName": { "type": ["string", "null"] },
+        "durationHours": { "type": "number", "enum": [2, 8, 24] },
+        "status": {
+          "type": "string",
+          "enum": ["active", "sold", "cancelled", "expired"]
+        },
+        "sellerClaimed": { "type": "boolean" },
+        "bidderClaimed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "sellerId",
+        "sellerName",
+        "itemId",
+        "itemName",
+        "category",
+        "tier",
+        "usableClasses",
+        "startingBid",
+        "currentBid",
+        "buyoutPrice",
+        "highestBidderId",
+        "highestBidderName",
+        "durationHours",
+        "status",
+        "sellerClaimed",
+        "bidderClaimed",
+        "createdAt",
+        "expiresAt",
+        "updatedAt"
+      ]
+    },
+    "AuctionRefund": {
+      "title": "AuctionRefund",
+      "description": "Escrow refund voucher generated atomically when an existing bidder is outbid or bought out.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "auctionId": { "type": "string" },
+        "recipientId": { "type": "string" },
+        "amount": { "type": "number" },
+        "itemName": { "type": "string" },
+        "claimed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "auctionId",
+        "recipientId",
+        "amount",
+        "itemName",
+        "claimed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPresence": {
+      "title": "RoomPresence",
+      "description": "Shared WebRTC peer signaling directory for active players in rooms/nexus.",
+      "type": "object",
+      "properties": {
+        "players": {
+          "type": "array",
+          "description": "Array of active player PeerJS entries { peerId, uid, username, zone, region, tx, ty, role, level, classId, gold, profs, updatedAt }.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "peerId": { "type": "string" },
+              "uid": { "type": "string" },
+              "username": { "type": "string" },
+              "zone": { "type": "string", "description": "Active map/zone ID including Realm biomes, PROFESSIONS hall, CASINO lounge, DUNGEON_* instances, and RAID_CITADEL raids." },
+              "region": { "type": "string" },
+              "tx": { "type": "number" },
+              "ty": { "type": "number" },
+              "role": { "type": "string", "enum": ["admin", "vip", "player"] },
+              "level": { "type": "number" },
+              "classId": { "type": "string" },
+              "gold": { "type": "number" },
+              "profs": { "type": "string" },
+              "prestiged": { "type": "boolean" },
+              "updatedAt": { "type": "number" }
+            },
+            "required": ["peerId", "uid", "username", "zone", "role", "updatedAt"]
+          }
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last room presence sync."
+        }
+      },
+      "required": ["players", "updatedAt"]
+    },
+    "DirectoryEntry": {
+      "title": "DirectoryEntry",
+      "description": "Public username-to-UID lookup entry with rank role (admin, vip, player).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "username": { "type": "string" },
+        "usernameLower": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "usernameLower", "role", "createdAt", "updatedAt"]
+    },
+    "SocialEntry": {
+      "title": "SocialEntry",
+      "description": "Friend or blocked player record inside a user's private social subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "username": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "role", "createdAt", "updatedAt"]
+    },
+    "PlayerGroup": {
+      "title": "PlayerGroup",
+      "description": "Active Party or Raid group with member roster and leader UID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["party", "raid"] },
+        "leaderUid": { "type": "string" },
+        "leaderName": { "type": "string" },
+        "memberUids": { "type": "array", "items": { "type": "string" } },
+        "members": { "type": "array", "items": { "type": "object" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "leaderUid", "leaderName", "memberUids", "members", "createdAt", "updatedAt"]
+    },
+    "GroupInvite": {
+      "title": "GroupInvite",
+      "description": "Pending Party or Raid group invitation addressed to a player UID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "groupId": { "type": "string" },
+        "groupType": { "type": "string", "enum": ["party", "raid"] },
+        "fromUid": { "type": "string" },
+        "fromUsername": { "type": "string" },
+        "fromRole": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "toUid": { "type": "string" },
+        "toUsername": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "groupId",
+        "groupType",
+        "fromUid",
+        "fromUsername",
+        "fromRole",
+        "toUid",
+        "toUsername",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Real-time chat message in global World/Trade/Announcement chat or a group's Party/Raid channel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "channel": { "type": "string", "enum": ["world", "trade", "party", "raid", "announcement"] },
+        "roomKey": { "type": "string" },
+        "senderUid": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderRole": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "text": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "channel", "roomKey", "senderUid", "senderName", "senderRole", "text", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Pending or resolved mutual friend request between two players.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "participants": { "type": "array", "items": { "type": "string" } },
+        "fromUid": { "type": "string" },
+        "fromUsername": { "type": "string" },
+        "fromRole": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "toUid": { "type": "string" },
+        "toUsername": { "type": "string" },
+        "toRole": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "participants",
+        "fromUid",
+        "fromUsername",
+        "fromRole",
+        "toUid",
+        "toUsername",
+        "toRole",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SocialSettings": {
+      "title": "SocialSettings",
+      "description": "Publicly readable per-player social privacy toggles (allowTrades, allowWhispers).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "allowTrades": { "type": "boolean" },
+        "allowWhispers": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "allowTrades", "allowWhispers", "updatedAt"]
+    },
+    "WhisperMessage": {
+      "title": "WhisperMessage",
+      "description": "Private player-to-player whisper message visible only to the sender and recipient.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "participants": { "type": "array", "items": { "type": "string" } },
+        "fromUid": { "type": "string" },
+        "senderUid": { "type": "string" },
+        "fromUsername": { "type": "string" },
+        "fromRole": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "toUid": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "toUsername": { "type": "string" },
+        "text": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "participants", "fromUid", "senderUid", "fromUsername", "fromRole", "toUid", "targetUid", "toUsername", "text", "createdAt"]
+    },
+    "TradeSession": {
+      "title": "TradeSession",
+      "description": "Synchronized two-player item trade session with mutual confirmation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "participantUids": { "type": "array", "items": { "type": "string" } },
+        "fromUid": { "type": "string" },
+        "fromUsername": { "type": "string" },
+        "fromRole": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "toUid": { "type": "string" },
+        "toUsername": { "type": "string" },
+        "toRole": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "status": { "type": "string", "enum": ["pending", "active", "completed", "cancelled", "declined"] },
+        "fromOfferSlots": { "type": "array", "items": { "type": "number" } },
+        "fromOfferItemIds": { "type": "array", "items": { "type": "string" } },
+        "fromOfferGold": { "type": "number" },
+        "toOfferSlots": { "type": "array", "items": { "type": "number" } },
+        "toOfferItemIds": { "type": "array", "items": { "type": "string" } },
+        "toOfferGold": { "type": "number" },
+        "fromAccepted": { "type": "boolean" },
+        "toAccepted": { "type": "boolean" },
+        "fromApplied": { "type": "boolean" },
+        "toApplied": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "participantUids",
+        "fromUid",
+        "fromUsername",
+        "fromRole",
+        "toUid",
+        "toUsername",
+        "toRole",
+        "status",
+        "fromOfferSlots",
+        "fromOfferItemIds",
+        "fromOfferGold",
+        "toOfferSlots",
+        "toOfferItemIds",
+        "toOfferGold",
+        "fromAccepted",
+        "toAccepted",
+        "fromApplied",
+        "toApplied",
+      "createdAt",
+      "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public post-tutorial character entry for the Nexus Hall of Legends leaderboard.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "characterId": { "type": "string" },
+        "username": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "vip", "player"] },
+        "classId": {
+          "type": "string",
+          "enum": ["wizard", "archer", "knight", "priest", "rogue", "necromancer"]
+        },
+        "prestiged": { "type": "boolean" },
+        "fame": { "type": "number" },
+        "level": { "type": "number" },
+        "gold": { "type": "number" },
+        "miningLevel": { "type": "number" },
+        "woodcuttingLevel": { "type": "number" },
+        "enchantingLevel": { "type": "number" },
+        "housingTier": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "characterId",
+        "username",
+        "role",
+        "classId",
+        "prestiged",
+        "fame",
+        "level",
+        "gold",
+        "miningLevel",
+        "woodcuttingLevel",
+        "enchantingLevel",
+        "housingTier",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private player account profile indexed by Firebase Auth UID."
+    },
+    "/users/{userId}/characters/{characterId}": {
+      "schema": { "$ref": "#/entities/CharacterRecord" },
+      "description": "Player's saved character slots (progress persists on death with gear/fame penalty)."
+    },
+    "/users/{userId}/friends/{friendUid}": {
+      "schema": { "$ref": "#/entities/SocialEntry" },
+      "description": "Player's saved friends list."
+    },
+    "/users/{userId}/blocked/{blockedUid}": {
+      "schema": { "$ref": "#/entities/SocialEntry" },
+      "description": "Player's blocked users list."
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Incoming and outgoing mutual friend requests."
+    },
+    "/socialSettings/{userId}": {
+      "schema": { "$ref": "#/entities/SocialSettings" },
+      "description": "Per-player social preferences for trades and whispers."
+    },
+    "/playerDirectory/{usernameLower}": {
+      "schema": { "$ref": "#/entities/DirectoryEntry" },
+      "description": "Public username lookup directory storing UID and role priority."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/RoomPresence" },
+      "description": "Real-time PeerJS peer signaling directory and world online roster (rooms/nexus)."
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/PlayerGroup" },
+      "description": "Active Party and Raid groups."
+    },
+    "/groups/{groupId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Party or Raid private group chat messages."
+    },
+    "/groupInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/GroupInvite" },
+      "description": "Pending Party and Raid invitations."
+    },
+    "/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Global World, Trade, and Admin Announcement chat messages."
+    },
+    "/whispers/{whisperId}": {
+      "schema": { "$ref": "#/entities/WhisperMessage" },
+      "description": "Private player-to-player whispers."
+    },
+    "/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradeSession" },
+      "description": "Real-time player-to-player item trade sessions."
+    },
+    "/auctions/{auctionId}": {
+      "schema": { "$ref": "#/entities/AuctionListing" },
+      "description": "Player-created marketplace auctions with bidding and instant buyout."
+    },
+    "/auctionRefunds/{refundId}": {
+      "schema": { "$ref": "#/entities/AuctionRefund" },
+      "description": "Atomic outbid refund vouchers claimable by the outbid player."
+    },
+    "/leaderboard/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Public post-tutorial hero rankings across Fame, Level, Gold, Professions, and Housing."
+    }
+  }
+}
