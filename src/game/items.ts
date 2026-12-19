@@ -3201,6 +3201,39 @@ export const ITEMS: Record<string, ItemDefinition> = {
     fameBonus: 10,
     goldValue: 65,
   },
+  gold_sack_small: {
+    id: 'gold_sack_small',
+    name: 'Small Gold Sack',
+    category: 'consumable',
+    tier: 'GOLD',
+    spriteId: 'item_gold_sack_small',
+    description: 'A stitched Nexus coin pouch awarded for completing early bounties. Click to open for Mystery Gold.',
+    goldMin: 45,
+    goldMax: 110,
+    goldValue: 0,
+  },
+  gold_sack_medium: {
+    id: 'gold_sack_medium',
+    name: 'Gilded Gold Sack',
+    category: 'consumable',
+    tier: 'GOLD',
+    spriteId: 'item_gold_sack_medium',
+    description: 'A heavy merchant satchel brimming with stamped Realm coins. Click to open for Mystery Gold.',
+    goldMin: 160,
+    goldMax: 360,
+    goldValue: 0,
+  },
+  gold_sack_large: {
+    id: 'gold_sack_large',
+    name: 'Royal Treasury Sack',
+    category: 'consumable',
+    tier: 'GOLD',
+    spriteId: 'item_gold_sack_large',
+    description: 'An arcane-sealed treasury sack reserved for Nexus champions. Click to open for Mystery Gold.',
+    goldMin: 450,
+    goldMax: 950,
+    goldValue: 0,
+  },
   // === DUNGEON KEYS ===
   key_cove: {
     id: 'key_cove',
@@ -3418,6 +3451,7 @@ export const TIER_LABELS: Record<string, string> = {
   G: 'God Set',
   POT: 'Consumable',
   KEY: 'Key',
+  GOLD: 'Gold Sack',
 };
 
 const TIER_GOLD_VALUES: Record<string, number> = {

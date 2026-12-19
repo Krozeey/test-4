@@ -136,3 +136,22 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #404861;
 }
+
+/* Smooth GPU-composited rolling text ticker for global Collection Log unlocks */
+@keyframes collectionTickerScroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-100%, 0, 0);
+  }
+}
+
+.collection-ticker-track {
+  display: inline-flex;
+  align-items: center;
+  padding-left: 100%;
+  white-space: nowrap;
+  will-change: transform;
+  animation: collectionTickerScroll 16s linear forwards;
+}

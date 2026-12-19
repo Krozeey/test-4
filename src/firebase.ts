@@ -41,6 +41,7 @@ import {
   getPetDefByEggItemId,
 } from './game/pets';
 import { canClassEquip, CLASS_LIST, CLASSES, PRESTIGE_FAME_REQUIREMENT } from './game/classes';
+import { normalizeQuestState } from './game/quests';
 import {
   createDefaultProfessions,
   createEmptyMaterials,
@@ -69,6 +70,7 @@ import {
   ItemDefinition,
   LeaderboardEntry,
   LeaderboardFilter,
+  MapId,
   MaterialId,
   MaterialsSatchel,
   PlayerGroup,
@@ -77,10 +79,12 @@ import {
   ProfessionsState,
   RoomPlayerEntry,
   SavedCharacter,
+  SharedInstanceState,
   SocialSettings,
   TradeSession,
   TradeStatus,
   WhisperEntry,
+  WorldBossId,
   WorldBossScheduleState,
   ZoneId,
 } from './game/types';
@@ -612,6 +616,7 @@ function normalizeCharacterPayload(uid: string, char: SavedCharacter) {
     mpPotions: clampInt(char.mpPotions, 0, 6),
     famePenalty: clampInt(Number(char.famePenalty ?? 0), 0, 100000000),
     prestiged: Boolean(char.prestiged),
+    questState: normalizeQuestState(char.questState),
   };
 }
 
@@ -2160,7 +2165,7 @@ function mapAuctionDoc(id: string, data: Record<string, unknown>): AuctionListin
 export async function fetchActiveAuctions(): Promise<AuctionListing[]> {
   const path = 'auctions';
   try {
-    const q = query(collection(db, 'auctions'), where('status', '==', 'active'), limit(60));
+    const q = query(collection(db, 'auctions'), where('status', '==', 'active'), limit(150));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => mapAuctionDoc(d.id, d.data() as Record<string, unknown>))
@@ -2173,7 +2178,7 @@ export async function fetchActiveAuctions(): Promise<AuctionListing[]> {
 export async function fetchMyAuctions(uid: string): Promise<AuctionListing[]> {
   const path = 'auctions';
   try {
-    const q = query(collection(db, 'auctions'), where('sellerId', '==', uid), limit(40));
+    const q = query(collection(db, 'auctions'), where('sellerId', '==', uid), limit(100));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => mapAuctionDoc(d.id, d.data() as Record<string, unknown>))
@@ -2186,7 +2191,7 @@ export async function fetchMyAuctions(uid: string): Promise<AuctionListing[]> {
 export async function fetchMyBids(uid: string): Promise<AuctionListing[]> {
   const path = 'auctions';
   try {
-    const q = query(collection(db, 'auctions'), where('highestBidderId', '==', uid), limit(40));
+    const q = query(collection(db, 'auctions'), where('highestBidderId', '==', uid), limit(100));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => mapAuctionDoc(d.id, d.data() as Record<string, unknown>))
@@ -2202,7 +2207,8 @@ export async function fetchPendingRefunds(uid: string): Promise<AuctionRefund[]>
     const q = query(
       collection(db, 'auctionRefunds'),
       where('recipientId', '==', uid),
-      limit(30)
+      where('claimed', '==', false),
+      limit(50)
     );
     const snap = await getDocs(q);
     return snap.docs
@@ -2592,6 +2598,7 @@ export async function fetchUserCharacters(uid: string): Promise<SavedCharacter[]
         mpPotions: clampInt(Number(data.mpPotions ?? 2), 0, 6),
         famePenalty: clampInt(Number(data.famePenalty ?? 0), 0, 100000000),
         prestiged: Boolean(data.prestiged),
+        questState: normalizeQuestState(data.questState),
         createdAt: createdTs,
       });
     }
@@ -2638,6 +2645,7 @@ export async function updateCloudCharacter(uid: string, char: SavedCharacter): P
       mpPotions: payload.mpPotions,
       famePenalty: payload.famePenalty,
       prestiged: payload.prestiged,
+      questState: payload.questState,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -2937,6 +2945,27 @@ export function subscribeWorldOnlinePlayers(
   );
 }
 
+export const ALL_WORLD_BOSS_IDS: WorldBossId[] = ['kraken', 'iron_golem', 'giant_spider'];
+
+function isValidWorldBossId(v: unknown): v is WorldBossId {
+  return v === 'kraken' || v === 'iron_golem' || v === 'giant_spider';
+}
+
+export function deterministicWorldBossForCycle(cycleKey: string): WorldBossId {
+  let h = 2166136261;
+  for (let i = 0; i < cycleKey.length; i++) {
+    h ^= cycleKey.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const idx = Math.abs(h) % ALL_WORLD_BOSS_IDS.length;
+  return ALL_WORLD_BOSS_IDS[idx];
+}
+
+export function pickRandomWorldBossId(prev?: WorldBossId): WorldBossId {
+  const pool = prev ? ALL_WORLD_BOSS_IDS.filter((id) => id !== prev) : ALL_WORLD_BOSS_IDS;
+  return pool[Math.floor(Math.random() * pool.length)] ?? 'kraken';
+}
+
 function sanitizeWorldBossSchedule(raw: unknown): WorldBossScheduleState {
   if (!raw || typeof raw !== 'object') return { overrideMode: 'AUTO' };
   const r = raw as Record<string, unknown>;
@@ -2948,11 +2977,54 @@ function sanitizeWorldBossSchedule(raw: unknown): WorldBossScheduleState {
       ? r.overrideMode
       : 'AUTO';
   const out: WorldBossScheduleState = { overrideMode: mode };
+  if (isValidWorldBossId(r.activeBossId)) out.activeBossId = r.activeBossId;
+  if (typeof r.lastCycleKey === 'string') out.lastCycleKey = r.lastCycleKey.slice(0, 64);
+  if (typeof r.cycleKey === 'string') out.cycleKey = r.cycleKey.slice(0, 64);
   if (typeof r.phaseStartedAtMs === 'number' && Number.isFinite(r.phaseStartedAtMs)) {
     out.phaseStartedAtMs = Math.round(r.phaseStartedAtMs);
   }
   if (typeof r.phaseEndsAtMs === 'number' && Number.isFinite(r.phaseEndsAtMs)) {
     out.phaseEndsAtMs = Math.round(r.phaseEndsAtMs);
+  }
+  if (typeof r.arenaLocked === 'boolean') out.arenaLocked = r.arenaLocked;
+  if (typeof r.arenaCountdownEndsAtMs === 'number' && Number.isFinite(r.arenaCountdownEndsAtMs)) {
+    out.arenaCountdownEndsAtMs = Math.round(r.arenaCountdownEndsAtMs);
+  }
+  if (typeof r.bossSpawned === 'boolean') out.bossSpawned = r.bossSpawned;
+  if (typeof r.bossDefeated === 'boolean') out.bossDefeated = r.bossDefeated;
+  if (typeof r.bossHp === 'number' && Number.isFinite(r.bossHp)) out.bossHp = Math.max(0, Math.round(r.bossHp));
+  if (typeof r.bossMaxHp === 'number' && Number.isFinite(r.bossMaxHp)) {
+    out.bossMaxHp = Math.max(1, Math.round(r.bossMaxHp));
+  }
+  if (typeof r.bossPhaseState === 'string') out.bossPhaseState = r.bossPhaseState.slice(0, 32);
+  if (typeof r.minionAliveCount === 'number' && Number.isFinite(r.minionAliveCount)) {
+    out.minionAliveCount = Math.max(0, Math.round(r.minionAliveCount));
+  }
+  if (Array.isArray(r.defeatedMinionIds)) {
+    out.defeatedMinionIds = r.defeatedMinionIds
+      .filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+      .slice(0, 64);
+  }
+  if (typeof r.entranceClosed === 'boolean') out.entranceClosed = r.entranceClosed;
+  if (typeof r.entranceClosesAtMs === 'number' && Number.isFinite(r.entranceClosesAtMs)) {
+    out.entranceClosesAtMs = Math.round(r.entranceClosesAtMs);
+  }
+  if (typeof r.arenaOpensAtMs === 'number' && Number.isFinite(r.arenaOpensAtMs)) {
+    out.arenaOpensAtMs = Math.round(r.arenaOpensAtMs);
+  }
+  if (typeof r.arenaLocksAtMs === 'number' && Number.isFinite(r.arenaLocksAtMs)) {
+    out.arenaLocksAtMs = Math.round(r.arenaLocksAtMs);
+  }
+  if (
+    r.arenaStage === 'minions' ||
+    r.arenaStage === 'waiting_to_open' ||
+    r.arenaStage === 'open_rush' ||
+    r.arenaStage === 'locked'
+  ) {
+    out.arenaStage = r.arenaStage;
+  }
+  if (typeof r.arenaPlayerCount === 'number' && Number.isFinite(r.arenaPlayerCount)) {
+    out.arenaPlayerCount = Math.max(1, Math.min(40, Math.round(r.arenaPlayerCount)));
   }
   if (typeof r.updatedAtMs === 'number' && Number.isFinite(r.updatedAtMs)) {
     out.updatedAtMs = Math.round(r.updatedAtMs);
@@ -2981,13 +3053,149 @@ export function subscribeWorldBossSchedule(
 
 export async function updateWorldBossSchedule(state: WorldBossScheduleState): Promise<void> {
   const ref = doc(db, 'rooms', 'world_boss');
-  const payload = {
+  const payload: Record<string, unknown> = {
     overrideMode: state.overrideMode ?? 'AUTO',
     phaseStartedAtMs: Math.round(state.phaseStartedAtMs ?? Date.now()),
     phaseEndsAtMs: Math.round(state.phaseEndsAtMs ?? 0),
     updatedAtMs: Date.now(),
     updatedAt: serverTimestamp(),
   };
+  if (state.activeBossId) payload.activeBossId = state.activeBossId;
+  if (state.lastCycleKey) payload.lastCycleKey = state.lastCycleKey;
+  if (state.cycleKey) payload.cycleKey = state.cycleKey;
+  if (typeof state.arenaLocked === 'boolean') payload.arenaLocked = state.arenaLocked;
+  if (typeof state.arenaCountdownEndsAtMs === 'number') {
+    payload.arenaCountdownEndsAtMs = Math.round(state.arenaCountdownEndsAtMs);
+  }
+  if (typeof state.bossSpawned === 'boolean') payload.bossSpawned = state.bossSpawned;
+  if (typeof state.bossDefeated === 'boolean') payload.bossDefeated = state.bossDefeated;
+  if (typeof state.bossHp === 'number') payload.bossHp = Math.max(0, Math.round(state.bossHp));
+  if (typeof state.bossMaxHp === 'number') payload.bossMaxHp = Math.max(1, Math.round(state.bossMaxHp));
+  if (typeof state.bossPhaseState === 'string') payload.bossPhaseState = state.bossPhaseState;
+  if (typeof state.minionAliveCount === 'number') payload.minionAliveCount = Math.max(0, Math.round(state.minionAliveCount));
+  if (Array.isArray(state.defeatedMinionIds)) payload.defeatedMinionIds = state.defeatedMinionIds.slice(0, 64);
+  if (typeof state.entranceClosed === 'boolean') payload.entranceClosed = state.entranceClosed;
+  if (typeof state.entranceClosesAtMs === 'number') {
+    payload.entranceClosesAtMs = Math.round(state.entranceClosesAtMs);
+  }
+  if (typeof state.arenaOpensAtMs === 'number') payload.arenaOpensAtMs = Math.round(state.arenaOpensAtMs);
+  if (typeof state.arenaLocksAtMs === 'number') payload.arenaLocksAtMs = Math.round(state.arenaLocksAtMs);
+  if (state.arenaStage) payload.arenaStage = state.arenaStage;
+  if (typeof state.arenaPlayerCount === 'number' && Number.isFinite(state.arenaPlayerCount)) {
+    payload.arenaPlayerCount = Math.max(1, Math.min(40, Math.round(state.arenaPlayerCount)));
+  }
+  await setDoc(ref, payload, { merge: true });
+}
+
+export async function syncWorldBossLiveState(partial: Partial<WorldBossScheduleState>): Promise<void> {
+  if (!auth.currentUser) return;
+  const ref = doc(db, 'rooms', 'world_boss');
+  const payload: Record<string, unknown> = {
+    updatedAtMs: Date.now(),
+    updatedAt: serverTimestamp(),
+  };
+  if (partial.activeBossId) payload.activeBossId = partial.activeBossId;
+  if (partial.lastCycleKey) payload.lastCycleKey = partial.lastCycleKey;
+  if (partial.cycleKey) payload.cycleKey = partial.cycleKey;
+  if (typeof partial.arenaLocked === 'boolean') payload.arenaLocked = partial.arenaLocked;
+  if (typeof partial.arenaCountdownEndsAtMs === 'number') {
+    payload.arenaCountdownEndsAtMs = Math.round(partial.arenaCountdownEndsAtMs);
+  }
+  if (typeof partial.bossSpawned === 'boolean') payload.bossSpawned = partial.bossSpawned;
+  if (typeof partial.bossDefeated === 'boolean') payload.bossDefeated = partial.bossDefeated;
+  if (typeof partial.bossHp === 'number') payload.bossHp = Math.max(0, Math.round(partial.bossHp));
+  if (typeof partial.bossMaxHp === 'number') payload.bossMaxHp = Math.max(1, Math.round(partial.bossMaxHp));
+  if (typeof partial.bossPhaseState === 'string') payload.bossPhaseState = partial.bossPhaseState;
+  if (typeof partial.minionAliveCount === 'number') payload.minionAliveCount = Math.max(0, Math.round(partial.minionAliveCount));
+  if (Array.isArray(partial.defeatedMinionIds)) payload.defeatedMinionIds = partial.defeatedMinionIds.slice(0, 64);
+  if (typeof partial.entranceClosed === 'boolean') payload.entranceClosed = partial.entranceClosed;
+  if (typeof partial.entranceClosesAtMs === 'number') {
+    payload.entranceClosesAtMs = Math.round(partial.entranceClosesAtMs);
+  }
+  if (typeof partial.arenaOpensAtMs === 'number') payload.arenaOpensAtMs = Math.round(partial.arenaOpensAtMs);
+  if (typeof partial.arenaLocksAtMs === 'number') payload.arenaLocksAtMs = Math.round(partial.arenaLocksAtMs);
+  if (partial.arenaStage) payload.arenaStage = partial.arenaStage;
+  if (typeof partial.arenaPlayerCount === 'number' && Number.isFinite(partial.arenaPlayerCount)) {
+    payload.arenaPlayerCount = Math.max(1, Math.min(40, Math.round(partial.arenaPlayerCount)));
+  }
+  await setDoc(ref, payload, { merge: true });
+}
+
+function sanitizeInstanceState(mapId: MapId, raw: unknown): SharedInstanceState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.seed !== 'number' || !Number.isFinite(r.seed)) return null;
+  if (typeof r.instanceId !== 'string' || !r.instanceId) return null;
+  const out: SharedInstanceState = {
+    mapId,
+    seed: Math.floor(r.seed) >>> 0,
+    instanceId: r.instanceId.slice(0, 64),
+    updatedAtMs: typeof r.updatedAtMs === 'number' && Number.isFinite(r.updatedAtMs) ? r.updatedAtMs : Date.now(),
+  };
+  if (typeof r.bossHp === 'number' && Number.isFinite(r.bossHp)) out.bossHp = Math.max(0, Math.round(r.bossHp));
+  if (typeof r.bossMaxHp === 'number' && Number.isFinite(r.bossMaxHp)) out.bossMaxHp = Math.max(1, Math.round(r.bossMaxHp));
+  if (typeof r.bossDefeated === 'boolean') out.bossDefeated = r.bossDefeated;
+  if (typeof r.chestOpened === 'boolean') out.chestOpened = r.chestOpened;
+  if (Array.isArray(r.defeatedEnemyIds)) {
+    out.defeatedEnemyIds = r.defeatedEnemyIds
+      .filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+      .slice(0, 128);
+  }
+  if (
+    r.exitPortal &&
+    typeof r.exitPortal === 'object' &&
+    typeof (r.exitPortal as Record<string, unknown>).x === 'number' &&
+    typeof (r.exitPortal as Record<string, unknown>).y === 'number'
+  ) {
+    out.exitPortal = {
+      x: (r.exitPortal as Record<string, number>).x,
+      y: (r.exitPortal as Record<string, number>).y,
+    };
+  }
+  return out;
+}
+
+export function subscribeInstanceState(
+  mapId: MapId,
+  onUpdate: (state: SharedInstanceState | null) => void
+): Unsubscribe {
+  const ref = doc(db, 'rooms', `instance_${mapId}`);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      onUpdate(sanitizeInstanceState(mapId, snap.data()));
+    },
+    (err) => {
+      console.warn(`Instance ${mapId} listener error:`, err);
+    }
+  );
+}
+
+export async function updateInstanceState(
+  mapId: MapId,
+  state: Partial<SharedInstanceState> & { seed?: number; instanceId?: string }
+): Promise<void> {
+  if (!auth.currentUser) return;
+  const ref = doc(db, 'rooms', `instance_${mapId}`);
+  const payload: Record<string, unknown> = {
+    mapId,
+    updatedAtMs: Date.now(),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof state.seed === 'number' && Number.isFinite(state.seed)) payload.seed = Math.floor(state.seed) >>> 0;
+  if (typeof state.instanceId === 'string') payload.instanceId = state.instanceId.slice(0, 64);
+  if (typeof state.bossHp === 'number' && Number.isFinite(state.bossHp)) payload.bossHp = Math.max(0, Math.round(state.bossHp));
+  if (typeof state.bossMaxHp === 'number' && Number.isFinite(state.bossMaxHp)) payload.bossMaxHp = Math.max(1, Math.round(state.bossMaxHp));
+  if (typeof state.bossDefeated === 'boolean') payload.bossDefeated = state.bossDefeated;
+  if (typeof state.chestOpened === 'boolean') payload.chestOpened = state.chestOpened;
+  if (Array.isArray(state.defeatedEnemyIds)) payload.defeatedEnemyIds = state.defeatedEnemyIds.slice(0, 128);
+  if (state.exitPortal === null || (state.exitPortal && typeof state.exitPortal.x === 'number' && typeof state.exitPortal.y === 'number')) {
+    payload.exitPortal = state.exitPortal;
+  }
   await setDoc(ref, payload, { merge: true });
 }
 
@@ -3829,6 +4037,59 @@ export async function kickGroupMember(
   });
 }
 
+export async function transferGroupLeader(
+  groupId: string,
+  currentLeaderUid: string,
+  newLeaderUid: string
+): Promise<void> {
+  if (currentLeaderUid === newLeaderUid) return;
+  const ref = doc(db, 'groups', groupId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const g = mapGroupDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (g.leaderUid !== currentLeaderUid) {
+      throw new Error('Only the leader can transfer leadership.');
+    }
+    const target = g.members.find((m) => m.uid === newLeaderUid);
+    if (!target) throw new Error('Player is no longer in this group.');
+    tx.update(ref, {
+      leaderUid: target.uid,
+      leaderName: target.username,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+export async function removeOfflineGroupMember(
+  groupId: string,
+  targetUid: string
+): Promise<void> {
+  const ref = doc(db, 'groups', groupId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const g = mapGroupDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (!g.memberUids.includes(targetUid)) return;
+    const nextMembers = g.members.filter((m) => m.uid !== targetUid);
+    if (nextMembers.length === 0) {
+      tx.delete(ref);
+      return;
+    }
+    const nextLeader =
+      g.leaderUid === targetUid
+        ? nextMembers[0]
+        : g.members.find((m) => m.uid === g.leaderUid) ?? nextMembers[0];
+    tx.update(ref, {
+      leaderUid: nextLeader.uid,
+      leaderName: nextLeader.username,
+      memberUids: nextMembers.map((m) => m.uid),
+      members: nextMembers,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
 export async function syncMemberClassInGroup(
   group: PlayerGroup,
   uid: string,
@@ -3875,6 +4136,8 @@ export function subscribeGlobalChat(
             ? 'trade'
             : data.channel === 'announcement'
             ? 'announcement'
+            : data.channel === 'collection'
+            ? 'collection'
             : 'world';
         list.push({
           id: d.id,
@@ -3931,7 +4194,7 @@ export function subscribeGroupChat(
 }
 
 export async function sendChatMessage(params: {
-  channel: 'world' | 'trade' | 'party' | 'raid' | 'announcement';
+  channel: 'world' | 'trade' | 'party' | 'raid' | 'announcement' | 'collection';
   groupId?: string | null;
   senderUid: string;
   senderName: string;
@@ -4397,3 +4660,113 @@ export async function fetchLeaderboardPage(
   }
 }
 
+export async function adminResetPlayerAccount(
+  targetUid: string,
+  options?: { wipeProfile?: boolean }
+): Promise<{ deletedCharacters: number; wipedProfile: boolean }> {
+  const cleanUid = targetUid.trim();
+  if (!cleanUid || cleanUid.length > 128) {
+    throw new Error('Invalid player UID.');
+  }
+  const wipeProfile = options?.wipeProfile !== false;
+  let deletedCharacters = 0;
+
+  // 1) Delete ALL saved characters under users/{targetUid}/characters
+  const charsPath = `users/${cleanUid}/characters`;
+  try {
+    while (true) {
+      const charsSnap = await getDocs(
+        query(collection(db, 'users', cleanUid, 'characters'), limit(25))
+      );
+      if (charsSnap.empty) break;
+      await Promise.all(charsSnap.docs.map((d) => deleteDoc(d.ref)));
+      deletedCharacters += charsSnap.docs.length;
+      if (charsSnap.docs.length < 25) break;
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, charsPath);
+  }
+
+  // 2) Best-effort cleanup of ALL leaderboard entries belonging to targetUid
+  try {
+    while (true) {
+      const lbSnap = await getDocs(
+        query(collection(db, 'leaderboard'), where('uid', '==', cleanUid), limit(25))
+      );
+      if (lbSnap.empty) break;
+      await Promise.all(lbSnap.docs.map((d) => deleteDoc(d.ref)));
+      if (lbSnap.docs.length < 25) break;
+    }
+  } catch (err) {
+    console.warn('Leaderboard cleanup skipped during account reset:', err);
+  }
+
+  // 3) Signal live client kick via forceResetAtMs (keeping login/email/username intact)
+  //    and wipe all account progression (housing, vault, bank, gold, materials, professions relocked, keys, pets)
+  const userPath = `users/${cleanUid}`;
+  const resetPayload: Record<string, unknown> = {
+    forceResetAtMs: Date.now(),
+    updatedAt: serverTimestamp(),
+  };
+  if (wipeProfile) {
+    resetPayload.gold = 0;
+    resetPayload.bankGold = 0;
+    resetPayload.bankDepositedAtMs = 0;
+    resetPayload.bestFame = 0;
+    resetPayload.vaultSlotsUnlocked = 6;
+    resetPayload.vaultItems = new Array(10).fill(null);
+    resetPayload.housingTier = 1;
+    resetPayload.housingChest = new Array(16).fill(null);
+    resetPayload.housingUpgradeTargetTier = 0;
+    resetPayload.housingUpgradeCompletesAtMs = 0;
+    resetPayload.materials = createEmptyMaterials();
+    resetPayload.professions = createDefaultProfessions();
+    resetPayload.keyPouch = [null, null, null, null];
+    resetPayload.ownedPets = [];
+    resetPayload.petIncubators = [null, null, null, null];
+    resetPayload.equippedPetId = null;
+    resetPayload.petCollection = {};
+  }
+  try {
+    await updateDoc(doc(db, 'users', cleanUid), resetPayload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, userPath);
+  }
+
+  return { deletedCharacters, wipedProfile: wipeProfile };
+}
+
+export function subscribeUserForceReset(
+  uid: string,
+  onForceReset: (resetAtMs: number) => void
+): Unsubscribe {
+  const path = `users/${uid}`;
+  let initialized = false;
+  let lastSeenResetMs = 0;
+
+  return onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      if (!snap.exists()) {
+        initialized = true;
+        return;
+      }
+      const data = snap.data();
+      const raw = typeof data.forceResetAtMs === 'number' && Number.isFinite(data.forceResetAtMs)
+        ? data.forceResetAtMs
+        : 0;
+      if (!initialized) {
+        initialized = true;
+        lastSeenResetMs = raw;
+        return;
+      }
+      if (raw > lastSeenResetMs) {
+        lastSeenResetMs = raw;
+        onForceReset(raw);
+      }
+    },
+    (error) => {
+      console.warn('Force-reset listener error:', path, error);
+    }
+  );
+}

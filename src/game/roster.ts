@@ -36,6 +36,7 @@ export function createCharacterRecord(
     mpPotions: 2,
     famePenalty: 0,
     prestiged: false,
+    questState: { active: [], completedIds: [] },
     createdAt: Date.now(),
   };
 }

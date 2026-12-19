@@ -7,15 +7,30 @@ import {
   getCrateKeyForDungeon,
   getItem,
   isKeyItem,
+  ITEMS,
   MATERIAL_DEFS,
   RAID_KEY_ITEMS,
+  TIER_ORDER,
 } from './items';
 import { createCharacterRecord } from './roster';
 import { getPetDef, isPetEggItem, PetDefinition, rollPetEggForKill } from './pets';
 import { getSpriteBank, SpriteBank } from './sprites';
 import {
+  cloneQuestState,
+  computeSmartGearUpgradeReward,
+  createEmptyQuestState,
+  isQuestActive,
+  isQuestCompleted,
+  isQuestReadyToTurnIn,
+  MAX_ACTIVE_QUESTS,
+  normalizeQuestState,
+  QUEST_REGISTRY,
+  TUTORIAL_QUEST_ID,
+} from './quests';
+import {
   BagTier,
   BreakableWall,
+  CharacterQuestState,
   CharacterStats,
   ClassId,
   DeathSummary,
@@ -43,8 +58,10 @@ import {
   ProjectileEntity,
   RoomPlayerEntry,
   SavedCharacter,
+  SharedInstanceState,
   WorldChest,
   WorldBossHudState,
+  WorldBossId,
   WorldBossPhase,
   WorldBossScheduleState,
   WorldGatherNode,
@@ -92,9 +109,13 @@ export interface EnginePersistenceCallbacks {
   ) => void;
   onGameEvent?: (event: { text: string; color?: string; rareDrop?: boolean }) => void;
   onWorldEvent?: (event: WorldSyncEvent) => void;
+  onWorldBossLiveSync?: (partial: Partial<WorldBossScheduleState>) => void;
+  onInstanceSync?: (mapId: MapId, state: Partial<SharedInstanceState>) => void;
+  onInstanceEnter?: (mapId: MapId | null) => void;
   onLeaderboardSyncNeeded?: (char: SavedCharacter) => void;
   onKeyPouchChange?: (keyPouch: (string | null)[]) => void;
-  onPetEggAcquired?: (petId: string) => void;
+  onPetEggAcquired?: (petId: string, meta?: { chanceLabel?: string; sourceName?: string }) => void;
+  onWorldBossDefeatedWorldChat?: (bossName: string, arenaPlayerCount: number) => void;
 }
 
 interface RemotePlayerState {
@@ -174,6 +195,11 @@ export class GameEngine {
   private dungeonMaps: Partial<Record<MapId, GameMap>> = {};
   private activeMap: GameMap;
   private tutorialCleared = false;
+  private questState: CharacterQuestState = createEmptyQuestState();
+  private tutorialMobsKilled = 0;
+  private tutorialEliteKilled = false;
+  private tutorialBossKilled = false;
+  private tutorialChestLooted = false;
   private realmReturnX: number | null = null;
   private realmReturnY: number | null = null;
   private dungeonExitPortals: Partial<Record<MapId, { x: number; y: number }>> = {};
@@ -232,6 +258,11 @@ export class GameEngine {
   private fireCooldown = 0;
   private spellCooldown = 0;
   private cloakTimer = 0;
+  private webSlowTimer = 0;
+  private poisonTimer = 0;
+  private poisonTickTimer = 0;
+  private poisonDamage = 0;
+  private poisonSourceName = 'Poison';
   private playerHitFlash = 0;
   private teleportFlash = 0;
 
@@ -267,6 +298,7 @@ export class GameEngine {
   private telegraphs: GroundTelegraph[] = [];
   private hazardZones: FloorHazardZone[] = [];
   private floorKeys: FloorKeyDrop[] = [];
+  private lastEggDropMeta = new Map<string, { chanceLabel: string; sourceName: string }>();
   private projectiles: ProjectileEntity[] = [];
   private bags: LootBagEntity[] = [];
   private floatingTexts: FloatingText[] = [];
@@ -279,19 +311,32 @@ export class GameEngine {
   private currentFiringEnemyName?: string;
   private lastPotionFullLogMs = 0;
 
-  // World Boss ("Abyssal Kraken") hourly event & fight state
+  // World Boss hourly random rotation & fight state (Kraken / Iron Golem / Giant Spider)
   private worldBossSchedule: WorldBossScheduleState = { overrideMode: 'AUTO' };
+  private activeWorldBossId: WorldBossId = 'kraken';
   private worldBossActiveCycleKey = '';
   private worldBossArenaLocked = false;
   private worldBossArenaCountdown = 0;
+  private worldBossEntranceClosed = false;
+  private worldBossEntranceClosesAtMs = 0;
+  private worldBossArenaStage: 'minions' | 'waiting_to_open' | 'open_rush' | 'locked' = 'minions';
+  private worldBossArenaOpensAtMs = 0;
+  private worldBossArenaLocksAtMs = 0;
+  private worldBossBridgeMinionIds = new Set<number>();
   private worldBossBossSpawned = false;
   private worldBossDefeated = false;
-  private worldBossPhaseState: 'NORMAL' | 'DAZED' | 'SUBMERGED' = 'NORMAL';
+  private worldBossPhaseState: 'NORMAL' | 'DAZED' | 'SUBMERGED' | 'SHIELDED' = 'NORMAL';
+  private worldBossEnraged = false;
   private worldBossDazedTimer = 0;
   private worldBossDazedTriggers = new Set<number>();
   private worldBossSubmergeTriggers = new Set<number>();
+  private worldBossGolemWaveTriggers = new Set<number>();
+  private worldBossSpiderWaveTriggers = new Set<number>();
   private worldBossWaveMiniIds = new Set<number>();
+  private worldBossDefeatedMinionIds = new Set<number>();
   private worldBossTentacleTimer = 0.9;
+  private worldBossAbilityTimer = 1.6;
+  private worldBossSpecialTimer = 3.2;
   private worldBossWaterAngle = 0;
   private worldBossJumpAnim = 0; // >0 while leaping in/out of water
   private worldBossJumpMode: 'none' | 'submerge' | 'emerge' = 'none';
@@ -305,6 +350,28 @@ export class GameEngine {
   }> = [];
   private worldBossSwimWakeTimer = 0;
   private worldBossReturnPortalActive = false;
+  // Iron Titan Golem center stomp slam state
+  private golemSlamPhase: 'idle' | 'walking_center' | 'charging' = 'idle';
+  private golemSlamTimer = 0;
+  private golemSlamDuration = 4.6;
+  private golemSlamCooldown = 11.5;
+  private golemStompLeg: -1 | 1 = 1;
+  private golemSlamRumbleTimer = 0;
+  private golemSlamImpactTimer = 0;
+  private golemSlamImpactMaxAge = 1.25;
+  private golemSlamImpactX = 0;
+  private golemSlamImpactY = 0;
+  private golemSlamImpactRadius = 456;
+  private lastWorldBossLiveSyncMs = 0;
+  private lastWorldBossDmgBroadcastMs = 0;
+  private worldBossDynamicMinionSeq = 0;
+  private worldBossArenaScalePlayers = 1;
+  private worldBossBridgeScalePlayers = 1;
+
+  // Shared Instance Sync state for ALL Dungeons, Raids, God Bosses & future instanced maps
+  private sharedInstances: Partial<Record<MapId, SharedInstanceState>> = {};
+  private lastInstanceDmgBroadcastMs = 0;
+  private lastInstanceLiveSyncMs = 0;
 
   private respawnTimer = 0;
   private hudSyncTimer = 0;
@@ -343,10 +410,11 @@ export class GameEngine {
     this.housingMap = createHousingMap(this.housingTier);
     this.professionsMap = createProfessionsMap();
     this.casinoMap = createCasinoMap();
-    this.worldBossMap = createWorldBossMap();
-    this.populateWorldBossBridge();
-    this.realmMap = createRealmMap();
     this.activeMap = this.tutorialMap;
+    this.realmMap = createRealmMap();
+    this.activeWorldBossId = this.computeDeterministicBossForHour(Date.now());
+    this.worldBossMap = createWorldBossMap(this.activeWorldBossId);
+    this.populateWorldBossBridge();
     this.initNewRun(false);
   }
 
@@ -713,6 +781,75 @@ export class GameEngine {
     return false;
   }
 
+  public adminEquipGodGear(): boolean {
+    if (this.phase !== 'PLAYING') return false;
+    const slots: Array<Exclude<keyof EquipmentLoadout, 'pet'>> = [
+      'weapon',
+      'ability',
+      'armor',
+      'neck',
+      'ring',
+    ];
+    const allItems = Object.values(ITEMS);
+    let equippedCount = 0;
+    for (const slot of slots) {
+      const candidates = allItems
+        .filter((it) => it.category === slot && canClassEquip(this.classId, it))
+        .sort((a, b) => {
+          const td = (TIER_ORDER[b.tier] ?? 0) - (TIER_ORDER[a.tier] ?? 0);
+          if (td !== 0) return td;
+          const scoreA =
+            (a.maxDmg ?? 0) +
+            (a.bonuses?.att ?? 0) * 6 +
+            (a.bonuses?.def ?? 0) * 6 +
+            (a.bonuses?.dex ?? 0) * 6 +
+            (a.bonuses?.spd ?? 0) * 4 +
+            (a.bonuses?.vit ?? 0) * 4 +
+            (a.bonuses?.wis ?? 0) * 4 +
+            (a.bonuses?.maxHp ?? 0) * 0.25 +
+            (a.bonuses?.maxMp ?? 0) * 0.25;
+          const scoreB =
+            (b.maxDmg ?? 0) +
+            (b.bonuses?.att ?? 0) * 6 +
+            (b.bonuses?.def ?? 0) * 6 +
+            (b.bonuses?.dex ?? 0) * 6 +
+            (b.bonuses?.spd ?? 0) * 4 +
+            (b.bonuses?.vit ?? 0) * 4 +
+            (b.bonuses?.wis ?? 0) * 4 +
+            (b.bonuses?.maxHp ?? 0) * 0.25 +
+            (b.bonuses?.maxMp ?? 0) * 0.25;
+          return scoreB - scoreA;
+        });
+      const best = candidates[0];
+      if (!best) continue;
+      const prev = this.equipment[slot];
+      if (prev && prev.id === best.id) {
+        equippedCount++;
+        continue;
+      }
+      this.equipment[slot] = best;
+      if (prev) {
+        const emptyIdx = this.inventory.findIndex((s) => s === null);
+        if (emptyIdx >= 0) this.inventory[emptyIdx] = prev;
+      }
+      equippedCount++;
+    }
+    const maxStats = this.getTotalStats();
+    this.hp = Math.min(this.hp, maxStats.maxHp);
+    this.mp = Math.min(this.mp, maxStats.maxMp);
+    this.saveActiveCharacter();
+    this.emitHud();
+    retroAudio.playLevelUp();
+    this.spawnFloatingText(
+      this.px,
+      this.py - 28,
+      `GOD GEAR EQUIPPED (${CLASSES[this.classId].name.toUpperCase()})!`,
+      '#fde047',
+      1.15
+    );
+    return equippedCount > 0;
+  }
+
   public adminSpawnBag(tier: BagTier, items: ItemDefinition[]) {
     if (this.phase !== 'PLAYING' || items.length === 0) return;
     const offsetAng = Math.random() * Math.PI * 2;
@@ -852,18 +989,29 @@ export class GameEngine {
     this.floorKeys = this.floorKeys.filter((fk) => fk.mapId !== dungeonId);
     const list: EnemyEntity[] = [];
     const diff = cfg.difficulty; // 1..6 (6 = Raid)
+    const inst = this.sharedInstances[dungeonId];
+    const defeatedSet = new Set<number>(inst?.defeatedEnemyIds ?? []);
+    const baseEntityId = 500000 + diff * 10000;
     let bossAnchorX = map.bossChestTile ? map.bossChestTile.x : Math.floor(map.size / 2) * TILE_SIZE;
     let bossAnchorY = map.bossChestTile ? map.bossChestTile.y : Math.floor(map.size / 2) * TILE_SIZE;
 
-    for (const sp of map.dungeonSpawns ?? []) {
+    const spawns = map.dungeonSpawns ?? [];
+    for (let sIdx = 0; sIdx < spawns.length; sIdx++) {
+      const sp = spawns[sIdx];
+      const detId = baseEntityId + sIdx;
       if (sp.isBoss) {
         bossAnchorX = sp.x;
         bossAnchorY = sp.y;
-        const hp = [3600, 7200, 12500, 20500, 32000, 54000][diff - 1] ?? 4200;
+        if (inst?.bossDefeated || defeatedSet.has(detId)) continue;
+        const maxHp = [3600, 7200, 12500, 20500, 32000, 54000][diff - 1] ?? 4200;
+        const hp =
+          typeof inst?.bossHp === 'number' && inst.bossHp > 0
+            ? Math.min(maxHp, inst.bossHp)
+            : maxHp;
         const def = [10, 15, 21, 28, 35, 44][diff - 1] ?? 12;
         const xp = [140, 270, 460, 760, 1180, 2200][diff - 1] ?? 180;
         list.push({
-          id: this.nextEntityId++,
+          id: detId,
           kind: cfg.bossKind,
           name: cfg.bossName,
           zone: cfg.biomeZone,
@@ -873,7 +1021,7 @@ export class GameEngine {
           vy: 0,
           radius: diff >= 6 ? 24 : 20,
           hp,
-          maxHp: hp,
+          maxHp,
           def,
           xp,
           speed: 62 + diff * 6,
@@ -893,13 +1041,14 @@ export class GameEngine {
           dmgScale: 1.0 + diff * 0.28,
         });
       } else {
+        if (defeatedSet.has(detId)) continue;
         const roomBoost = sp.roomIndex >= 5 ? 1.4 : sp.roomIndex >= 3 ? 1.2 : 1.0;
         const baseHp = [210, 390, 700, 1180, 1850, 2800][diff - 1] ?? 240;
         const hp = Math.round(baseHp * roomBoost);
         const def = Math.round(([2, 5, 9, 13, 17, 24][diff - 1] ?? 4) * (sp.roomIndex >= 3 ? 1.15 : 1.0));
         const xp = Math.round(([18, 34, 62, 105, 165, 260][diff - 1] ?? 22) * roomBoost);
         list.push({
-          id: this.nextEntityId++,
+          id: detId,
           kind: cfg.mobKind,
           name: sp.roomIndex >= 5 ? `Royal ${cfg.mobName}` : cfg.mobName,
           zone: cfg.biomeZone,
@@ -913,10 +1062,10 @@ export class GameEngine {
           def,
           xp,
           speed: 70 + diff * 7,
-          aggroRange: 310,
+          aggroRange: 300,
           spriteId: `enemy_${cfg.mobKind}`,
           facing: -1,
-          aiTimer: Math.random() * 4,
+          aiTimer: Math.random() * 5,
           fireTimer: randRange(0.6, 1.4),
           patternStep: 0,
           hitFlashTimer: 0,
@@ -930,9 +1079,9 @@ export class GameEngine {
     }
     this.dungeonEnemies[dungeonId] = list;
 
-    // Place static Locked Boss Chest on the Boss Altar (unlocks when Boss dies!)
+    // Place static Boss Chest on the Boss Altar (unlocked immediately if shared instance boss already died)
     this.bossChests.push({
-      id: this.nextEntityId++,
+      id: baseEntityId + 9999,
       mapId: dungeonId,
       zone: cfg.biomeZone,
       x: map.bossChestTile ? map.bossChestTile.x : bossAnchorX,
@@ -941,11 +1090,14 @@ export class GameEngine {
       dungeonId,
       minGold: cfg.goldMin,
       maxGold: cfg.goldMax,
-      opened: false,
-      locked: true,
+      opened: Boolean(inst?.chestOpened),
+      locked: !inst?.bossDefeated,
       respawnAtMs: 0,
       label: `${cfg.label} Boss Chest`,
     });
+    if (inst?.bossDefeated && inst.exitPortal) {
+      this.dungeonExitPortals[dungeonId] = inst.exitPortal;
+    }
   }
 
   public adminTeleportToLocation(opts: {
@@ -957,9 +1109,10 @@ export class GameEngine {
   }) {
     if (this.phase !== 'PLAYING') return;
     if (isDungeonMapId(opts.mapId)) {
-      this.dungeonMaps[opts.mapId] = createDungeonMap(opts.mapId);
-      delete this.dungeonExitPortals[opts.mapId];
-      this.populateDungeon(opts.mapId, true);
+      const inst = this.sharedInstances[opts.mapId];
+      const shouldResetFresh = !inst || Boolean(inst.bossDefeated);
+      this.enterDungeon(opts.mapId, shouldResetFresh);
+      return;
     }
     const targetMap = this.getMapById(opts.mapId);
     if (!targetMap) return;
@@ -1035,6 +1188,7 @@ export class GameEngine {
     this.telegraphs = [];
     this.bags = [];
     this.activeMap = targetMap;
+    this.persistence.onInstanceEnter?.(isDungeonMapId(targetMap.id) ? targetMap.id : null);
     this.tileCacheCanvas = null;
     this.px = destX;
     this.py = destY;
@@ -1045,6 +1199,9 @@ export class GameEngine {
     this.spawnFloatingText(this.px, this.py - 20, banner, '#facc15', 1.15);
     this.revealExplored();
     this.syncMusicMode();
+    if (this.latestPresencePlayers.length > 0) {
+      this.syncPresenceRemotes(this.latestPresencePlayers);
+    }
     this.saveActiveCharacter();
     this.emitHud();
   }
@@ -1119,6 +1276,11 @@ export class GameEngine {
     this.realmReturnX = null;
     this.realmReturnY = null;
     this.tutorialCleared = skipTutorial;
+    this.questState = createEmptyQuestState();
+    this.tutorialMobsKilled = 0;
+    this.tutorialEliteKilled = false;
+    this.tutorialBossKilled = false;
+    this.tutorialChestLooted = false;
     this.activeMap = !enterPlaying ? this.realmMap : skipTutorial ? this.nexusMap : this.tutorialMap;
     this.tileCacheCanvas = null;
 
@@ -1184,12 +1346,36 @@ export class GameEngine {
     this.nexusEnemies = [];
     this.realmEnemies = [];
 
-    // Populate Tutorial Room 2 (easy slimes) and Room 3 (Crypt Warden miniboss)
-    const slimeCoords = [
-      [17.5, 21.5],
-      [19.5, 25.5],
-      [22.5, 21.5],
-      [23.5, 25.5],
+    // Populate winding 80x80 Tutorial Crypt alleyways & chambers:
+    // Total regular tutorial slimes = 20 (matches TUTORIAL_REGULAR_MOB_COUNT)
+    const slimeCoords: [number, number][] = [
+      // West Hall
+      [9.5, 42.5],
+      [13.5, 44.5],
+      [11.5, 39.5],
+      [7.5, 43.5],
+      // Hall 2 North
+      [10.5, 34.0],
+      [10.5, 29.0],
+      // Upper Gallery + East Lookout
+      [12.5, 22.5],
+      [17.5, 20.5],
+      [21.5, 23.0],
+      [28.5, 21.5],
+      // Hall 3 Switchback South
+      [24.5, 29.5],
+      [24.5, 35.5],
+      // Lower Central Junction + South Reliquary Nook
+      [24.5, 45.5],
+      [29.5, 43.5],
+      [32.5, 45.5],
+      [28.5, 55.5],
+      // Hall 4 East-to-North
+      [40.5, 45.5],
+      [43.5, 36.5],
+      // Vanguard Vault flankers
+      [40.5, 23.5],
+      [40.5, 27.5],
     ];
     for (const [sx, sy] of slimeCoords) {
       const wx = sx * TILE_SIZE;
@@ -1222,34 +1408,71 @@ export class GameEngine {
       });
     }
 
-    const bossX = 35.5 * TILE_SIZE;
-    const bossY = 23.5 * TILE_SIZE;
+    // Midway Elite (Vanguard Vault)
+    const eliteX = 44.5 * TILE_SIZE;
+    const eliteY = 25.5 * TILE_SIZE;
+    this.tutorialEnemies.push({
+      id: this.nextEntityId++,
+      kind: 'tutorial_elite',
+      name: 'Shadow Vanguard',
+      zone: 'TUTORIAL',
+      x: eliteX,
+      y: eliteY,
+      vx: 0,
+      vy: 0,
+      radius: 17,
+      hp: 260,
+      maxHp: 260,
+      def: 2,
+      xp: 38,
+      speed: 58,
+      aggroRange: 270,
+      spriteId: 'enemy_tutorial_elite',
+      facing: -1,
+      aiTimer: 0,
+      fireTimer: 1.0,
+      patternStep: 0,
+      hitFlashTimer: 0,
+      homeX: eliteX,
+      homeY: eliteY,
+      isGod: false,
+      isElder: true,
+    });
+
+    // Demi-Boss (Grand Sanctum Arena) - towering scale & physically throws huge shadow balls!
+    const bossX = 61.5 * TILE_SIZE;
+    const bossY = 47.0 * TILE_SIZE;
     this.tutorialEnemies.push({
       id: this.nextEntityId++,
       kind: 'tutorial_boss',
-      name: 'Crypt Warden',
+      name: 'Hollow Shadowlord',
       zone: 'TUTORIAL',
       x: bossX,
       y: bossY,
       vx: 0,
       vy: 0,
-      radius: 17,
-      hp: 340,
-      maxHp: 340,
-      def: 2,
-      xp: 55,
-      speed: 62,
-      aggroRange: 260,
+      radius: 34,
+      hp: 680,
+      maxHp: 680,
+      def: 3,
+      xp: 95,
+      speed: 56,
+      aggroRange: 420,
       spriteId: 'enemy_tutorial_boss',
       facing: -1,
       aiTimer: 0,
-      fireTimer: 0.9,
+      fireTimer: 1.0,
       patternStep: 0,
       hitFlashTimer: 0,
       homeX: bossX,
       homeY: bossY,
       isGod: false,
+      castPhase: 'idle',
+      castTimer: 0,
+      castDuration: 0.65,
+      castTargetAngle: -Math.PI / 2,
     });
+    this.syncTutorialGateState(false);
 
     // Spawn a harmless Training Dummy in Nexus East Training Yard so players can test weapons/spells immediately
     const dummyX = (Math.floor(this.nexusMap.size / 2) + 11.5) * TILE_SIZE;
@@ -1388,6 +1611,11 @@ export class GameEngine {
     this.realmReturnX = null;
     this.realmReturnY = null;
     this.tutorialCleared = saved.tutorialCleared;
+    this.questState = normalizeQuestState(saved.questState);
+    this.tutorialMobsKilled = 0;
+    this.tutorialEliteKilled = false;
+    this.tutorialBossKilled = saved.tutorialCleared;
+    this.tutorialChestLooted = false;
     this.activeMap = saved.tutorialCleared ? this.nexusMap : this.tutorialMap;
     this.tileCacheCanvas = null;
 
@@ -1467,6 +1695,7 @@ export class GameEngine {
       mpPotions: this.mpPotions,
       famePenalty: this.famePenalty,
       prestiged: this.prestiged,
+      questState: cloneQuestState(this.questState),
       createdAt: this.activeCharacterCreatedAt,
     };
   }
@@ -1487,6 +1716,26 @@ export class GameEngine {
     }
     this.clearInputs();
     this.initNewRun(false, false, this.classId, this.username);
+  }
+
+  public forceResetToCharacterSelect() {
+    // Deliberately skips saveActiveCharacter() so wiped characters are never resurrected in Firestore.
+    this.clearInputs();
+    this.activeCharacterId = null;
+    this.questState = createEmptyQuestState();
+    this.tutorialMobsKilled = 0;
+    this.tutorialEliteKilled = false;
+    this.tutorialBossKilled = false;
+    this.tutorialChestLooted = false;
+    this.tutorialCleared = false;
+    this.bestFame = 0;
+    this.gold = 0;
+    this.housingTier = 1;
+    this.professions = createDefaultProfessions();
+    this.keyPouch = [null, null, null, null];
+    this.equippedPetId = null;
+    this.initNewRun(false, false, 'wizard', this.username);
+    retroAudio.setMusicMode('title');
   }
 
   public getPhase(): GamePhase {
@@ -1557,7 +1806,11 @@ export class GameEngine {
     if (this.activeMap.id === 'HOUSING') return 'HOMESTEAD';
     if (this.activeMap.id === 'PROFESSIONS') return 'PROFESSION HALL';
     if (this.activeMap.id === 'CASINO') return 'CRATE ROOM';
-    if (this.activeMap.id === 'WORLD_BOSS') return 'KRAKEN ARENA';
+    if (this.activeMap.id === 'WORLD_BOSS') {
+      if (this.activeWorldBossId === 'iron_golem') return 'IRON COLOSSEUM';
+      if (this.activeWorldBossId === 'giant_spider') return 'SPIDER LAIR';
+      return 'KRAKEN ARENA';
+    }
     if (isDungeonMapId(this.activeMap.id)) {
       return DUNGEON_CONFIGS[this.activeMap.id]?.label.toUpperCase() ?? 'DUNGEON';
     }
@@ -1573,7 +1826,11 @@ export class GameEngine {
     if (this.activeMap.id === 'HOUSING') return 'Housing';
     if (this.activeMap.id === 'PROFESSIONS') return 'Profession Hall';
     if (this.activeMap.id === 'CASINO') return 'Crate Room';
-    if (this.activeMap.id === 'WORLD_BOSS') return 'Kraken Arena';
+    if (this.activeMap.id === 'WORLD_BOSS') {
+      if (this.activeWorldBossId === 'iron_golem') return 'Iron Colosseum';
+      if (this.activeWorldBossId === 'giant_spider') return 'Spider Lair';
+      return 'Kraken Arena';
+    }
     if (isDungeonMapId(this.activeMap.id)) {
       return DUNGEON_CONFIGS[this.activeMap.id]?.label ?? 'Dungeon';
     }
@@ -1715,6 +1972,7 @@ export class GameEngine {
       const mapId = this.activeMap.id;
       const inSafeHub =
         mapId === 'NEXUS' ||
+        mapId === 'TUTORIAL' ||
         mapId === 'VAULT' ||
         mapId === 'AUCTION' ||
         mapId === 'BANK' ||
@@ -1918,20 +2176,29 @@ export class GameEngine {
       };
     }
 
-    // 4.5 Check Beach World Boss Gate
-    if (this.activeMap.id === 'REALM' && this.realmMap.worldBossGate) {
-      const gate = this.realmMap.worldBossGate;
-      if (Math.hypot(this.px - gate.x, this.py - gate.y) < 88) {
-        const wb = this.computeWorldBossHudState();
-        const prompt = wb.gateOpen
-          ? 'Press [F] or Click to Enter Abyssal Kraken Gate!'
-          : `World Boss Gate Closed · ${wb.timerLabel}`;
-        return {
-          kind: 'door',
-          id: 'world_boss_gate',
-          label: 'WORLD BOSS GATE',
-          prompt,
-        };
+    // 4.5 Check all 3 World Boss Gates across the Realm (Kraken Beach, Golem Colosseum, Spider Lair)
+    if (this.activeMap.id === 'REALM') {
+      const gates = this.realmMap.worldBossGates ?? {};
+      const wb = this.computeWorldBossHudState();
+      const ids: WorldBossId[] = ['kraken', 'iron_golem', 'giant_spider'];
+      for (const bid of ids) {
+        const g = gates[bid];
+        if (!g) continue;
+        if (Math.hypot(this.px - g.x, this.py - g.y) < 92) {
+          const isActive = bid === this.activeWorldBossId;
+          const bossMeta = this.getWorldBossMeta(bid);
+          const prompt = wb.gateOpen && isActive
+            ? `Press [F] or Click to Enter ${bossMeta.arenaName}!`
+            : wb.gateOpen && !isActive
+            ? `Sealed this hour · ${this.getWorldBossMeta(this.activeWorldBossId).arenaName} is active!`
+            : `World Boss Gate Closed · ${wb.timerLabel}`;
+          return {
+            kind: 'door',
+            id: `world_boss_gate:${bid}`,
+            label: wb.gateOpen && isActive ? bossMeta.label.toUpperCase() : 'SEALED WORLD BOSS GATE',
+            prompt,
+          };
+        }
       }
     }
 
@@ -2048,8 +2315,9 @@ export class GameEngine {
       this.gatherNearbyNode();
       return;
     }
-    if (near.id === 'world_boss_gate') {
-      this.enterWorldBossGate();
+    if (near.id.startsWith('world_boss_gate:')) {
+      const gateBossId = near.id.slice('world_boss_gate:'.length) as WorldBossId;
+      this.enterWorldBossGate(gateBossId);
       return;
     }
     if (near.id === 'world_boss_arena_entry') {
@@ -2226,6 +2494,19 @@ export class GameEngine {
       return;
     }
     chest.opened = true;
+    if (chest.kind === 'boss' && chest.dungeonId) {
+      const inst = this.sharedInstances[chest.dungeonId];
+      if (inst) inst.chestOpened = true;
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'instance_sync',
+        mapId: chest.dungeonId,
+        action: 'chest_opened',
+        uid: this.accountUid ?? undefined,
+        instanceId: inst?.instanceId,
+      });
+      this.persistence.onInstanceSync?.(chest.dungeonId, { chestOpened: true });
+    }
     const baseGold = randInt(chest.minGold, chest.maxGold);
     const goldMult = this.getEquippedPet()?.perks.goldMult ?? 0;
     const goldFound = Math.max(0, Math.round(baseGold * (1 + goldMult)));
@@ -2279,14 +2560,16 @@ export class GameEngine {
         this.spawnLootBag(chest.x - 14, chest.y + 10, 'blue', alcoveLoot);
         retroAudio.playLootDrop(true);
       } else if (chest.mapId === 'TUTORIAL') {
-        const tutLoot: ItemDefinition[] = [
-          getItem('hp_potion'),
-          getItem('mp_potion'),
-          getItem('ring_t1'),
-        ];
-        this.spawnLootBag(chest.x, chest.y + 12, 'purple', tutLoot);
-        retroAudio.playLootDrop(true);
+        // Tutorial secret chest is strictly a gold treasure chest (no gear or potions).
+        this.tutorialChestLooted = true;
+        this.advanceQuestObjective(TUTORIAL_QUEST_ID, 'loot_chest', 1);
       }
+      this.trackQuestEvent({
+        kind: 'chest',
+        zone: chest.zone,
+        chestKind: chest.kind,
+        dungeonId: chest.dungeonId,
+      });
       if (this.entityActionsEnabled) {
         for (let k = 0; k < 10; k++) {
           const a = Math.random() * Math.PI * 2;
@@ -2309,6 +2592,12 @@ export class GameEngine {
       });
     } else {
       // Raid Boss Chest or Dungeon Boss Chest
+      this.trackQuestEvent({
+        kind: 'chest',
+        zone: chest.zone,
+        chestKind: chest.kind,
+        dungeonId: chest.dungeonId,
+      });
       const cfg = chest.dungeonId ? DUNGEON_CONFIGS[chest.dungeonId] : undefined;
       const diff = cfg?.difficulty ?? 1;
       const isRaid = Boolean(chest.dungeonId && isRaidMapId(chest.dungeonId));
@@ -2364,6 +2653,100 @@ export class GameEngine {
           text: `${chest.label}: +${goldFound}g, ${loot.map((i) => `${i.name} (${i.tier})`).join(', ')}${foundCrateKey ? `, & ${foundCrateKey.name}` : ''}`,
           color: gotGod ? '#facc15' : '#fb7185',
           rareDrop: true,
+        });
+      } else if (chest.mapId === 'WORLD_BOSS') {
+        // Personal World Boss Victory Chest (every player in the arena gets their own private chest!)
+        const loot: ItemDefinition[] = [
+          getItem(Math.random() < 0.5 ? 'greater_hp_potion' : 'greater_mp_potion'),
+          statPool[randInt(0, statPool.length - 1)],
+        ];
+        if (Math.random() < 0.6) {
+          loot.push(statPool[randInt(0, statPool.length - 1)]);
+        }
+
+        // High-tier progression gear (T6-T8) as baseline reward
+        const gearRoll = Math.random();
+        const baseTier: 'T6' | 'T7' | 'T8' =
+          gearRoll < 0.25 ? 'T6' : gearRoll < 0.7 ? 'T7' : 'T8';
+        const gearItem = pickRandom(getAllLootForTier(baseTier));
+        if (gearItem) loot.push(gearItem);
+
+        // Rare+ drops must stay genuinely rare!
+        let gotRarePlus = false;
+        let bagTier: BagTier = 'blue';
+        let floatLabel = 'WORLD BOSS CHEST!';
+        let floatColor = '#38bdf8';
+
+        if (Math.random() < 0.007) {
+          const godItem = pickRandom(getAllLootForTier('G'));
+          if (godItem) {
+            loot.push(godItem);
+            gotRarePlus = true;
+            bagTier = 'gold';
+            floatLabel = 'GOD TIER DROP!';
+            floatColor = '#facc15';
+          }
+        } else if (Math.random() < 0.022) {
+          const mrItem = pickRandom(getAllLootForTier('MR'));
+          if (mrItem) {
+            loot.push(mrItem);
+            gotRarePlus = true;
+            bagTier = 'crimson';
+            floatLabel = 'MYTHIC RARE DROP!';
+            floatColor = '#f43f5e';
+          }
+        } else if (Math.random() < 0.055) {
+          const urItem = pickRandom(getAllLootForTier('UR'));
+          if (urItem) {
+            loot.push(urItem);
+            gotRarePlus = true;
+            bagTier = 'crimson';
+            floatLabel = 'ULTRA RARE DROP!';
+            floatColor = '#fb7185';
+          }
+        } else if (Math.random() < 0.14) {
+          const rItem = pickRandom(getAllLootForTier('R'));
+          if (rItem) {
+            loot.push(rItem);
+            gotRarePlus = true;
+            bagTier = 'crimson';
+            floatLabel = 'RARE DROP!';
+            floatColor = '#e879f9';
+          }
+        }
+
+        // Occasional Crate / Raid key drop
+        const extras: string[] = [];
+        if (Math.random() < 0.14) {
+          const ck = getItem(Math.random() < 0.55 ? 'crate_key_sanctum' : 'crate_key_forge');
+          if (ck) {
+            extras.push(ck.name);
+            this.spawnFloorKey(chest.x + 16, chest.y + 18, ck);
+          }
+        }
+        if (Math.random() < 0.07) {
+          const rk = getItem(RAID_KEY_ITEMS[randInt(0, RAID_KEY_ITEMS.length - 1)]);
+          if (rk) {
+            extras.push(rk.name);
+            gotRarePlus = true;
+            this.spawnFloorKey(chest.x - 16, chest.y + 18, rk);
+          }
+        }
+
+        // Personal Boss Cores & Arcane Dust for every player opening their chest
+        this.persistence.onMaterialsEarned?.(
+          { boss_core: 2, arcane_dust: 4 },
+          { enchanting: 60 },
+          chest.label
+        );
+
+        this.spawnLootBag(chest.x + 18, chest.y + 8, bagTier, loot);
+        retroAudio.playLootDrop(true);
+        this.spawnFloatingText(chest.x, chest.y - 38, floatLabel, floatColor, 1.3);
+        this.persistence.onGameEvent?.({
+          text: `${chest.label}: +${goldFound}g, +2 Boss Core, +4 Arcane Dust, ${loot.map((i) => `${i.name} (${i.tier})`).join(', ')}${extras.length > 0 ? `, & ${extras.join(', ')}` : ''}`,
+          color: floatColor,
+          rareDrop: gotRarePlus,
         });
       } else {
         const loot: ItemDefinition[] = [
@@ -2507,7 +2890,14 @@ export class GameEngine {
       if (this.phase !== 'PLAYING') return;
       if (ev.uid && this.accountUid && ev.uid === this.accountUid) return;
       if (ev.zone && ev.zone !== this.activeMap.id) return;
+      let visualCount = 0;
+      for (let i = 0; i < this.projectiles.length; i++) {
+        if (this.projectiles[i].visualOnly) visualCount++;
+      }
+      if (visualCount >= 180 || this.projectiles.length >= 280) return;
       for (const p of ev.projectiles) {
+        if (visualCount >= 180 || this.projectiles.length >= 280) break;
+        visualCount++;
         this.projectiles.push({
           id: this.nextEntityId++,
           fromPlayer: false,
@@ -2535,17 +2925,37 @@ export class GameEngine {
     }
     if (ev.type === 'world_boss_sync') {
       if (ev.uid && this.accountUid && ev.uid === this.accountUid) return;
+      if (ev.action === 'rotate_boss' && ev.bossId) {
+        const inActiveFight =
+          this.activeMap.id === 'WORLD_BOSS' &&
+          (this.worldBossArenaLocked || this.worldBossBossSpawned);
+        if (!inActiveFight && ev.bossId !== this.activeWorldBossId) {
+          this.setActiveWorldBossId(ev.bossId, false);
+        }
+        return;
+      }
       if (ev.action === 'reset') {
-        // Never yank a player mid-fight inside the locked arena back to the bridge
         const inActiveFight =
           this.activeMap.id === 'WORLD_BOSS' &&
           (this.worldBossArenaLocked || this.worldBossBossSpawned);
         if (!inActiveFight) {
+          if (ev.bossId && ev.bossId !== this.activeWorldBossId) {
+            this.activeWorldBossId = ev.bossId;
+          }
           this.resetWorldBossInstance(false, false);
         }
         return;
       }
       if (ev.action === 'arena_lock') {
+        if (ev.bossId && ev.bossId !== this.activeWorldBossId && !this.worldBossBossSpawned) {
+          this.activeWorldBossId = ev.bossId;
+          this.worldBossMap = createWorldBossMap(ev.bossId);
+          this.populateWorldBossBridge();
+          if (this.activeMap.id === 'WORLD_BOSS') {
+            this.activeMap = this.worldBossMap;
+            this.tileCacheCanvas = null;
+          }
+        }
         if (!this.worldBossArenaLocked) {
           this.setWorldBossArenaGateLocked(true);
           this.worldBossArenaCountdown = Math.max(0, ev.arenaCountdownSec ?? 30);
@@ -2561,20 +2971,83 @@ export class GameEngine {
         }
         return;
       }
+      if (ev.action === 'boss_spawn') {
+        if (ev.bossId && ev.bossId !== this.activeWorldBossId) {
+          this.activeWorldBossId = ev.bossId;
+          this.worldBossMap = createWorldBossMap(ev.bossId);
+          if (this.activeMap.id === 'WORLD_BOSS') {
+            this.activeMap = this.worldBossMap;
+            this.tileCacheCanvas = null;
+          }
+        }
+        if (typeof ev.arenaPlayerCount === 'number') {
+          this.worldBossArenaScalePlayers = Math.max(1, Math.min(40, Math.round(ev.arenaPlayerCount)));
+        }
+        if (!this.worldBossBossSpawned) {
+          this.spawnActiveWorldBoss(false);
+        }
+        const boss = this.findActiveWorldBossEntity();
+        if (boss) {
+          if (typeof ev.bossMaxHp === 'number' && ev.bossMaxHp > 0) {
+            boss.maxHp = Math.round(ev.bossMaxHp);
+            boss.hp = Math.min(boss.hp, boss.maxHp);
+          }
+          if (typeof ev.arenaPlayerCount === 'number') {
+            boss.dmgScale = this.getWorldBossDmgScale(this.worldBossArenaScalePlayers, boss.kind);
+          }
+          if (typeof ev.bossHp === 'number' && ev.bossHp > 0 && ev.bossHp <= boss.maxHp) {
+            boss.hp = Math.min(boss.hp, ev.bossHp);
+          }
+        }
+        return;
+      }
+      if (ev.action === 'boss_defeated') {
+        if (!this.worldBossDefeated) {
+          this.markWorldBossDefeatedLocal(false);
+        }
+        return;
+      }
       if (ev.action === 'boss_damage' && typeof ev.bossHp === 'number') {
-        const kraken = this.worldBossEnemies.find((en) => en.kind === 'world_boss_kraken');
-        if (kraken && ev.bossHp < kraken.hp) {
-          kraken.hp = Math.max(1, ev.bossHp);
-          kraken.hitFlashTimer = 0.06;
+        const boss = this.findActiveWorldBossEntity();
+        if (boss && ev.bossHp < boss.hp) {
+          boss.hp = Math.max(1, ev.bossHp);
+          boss.hitFlashTimer = 0.06;
+        }
+        return;
+      }
+      if (
+        ev.action === 'minion_damage' &&
+        typeof ev.enemyId === 'number' &&
+        typeof ev.enemyHp === 'number'
+      ) {
+        const m = this.worldBossEnemies.find((en) => en.id === ev.enemyId);
+        if (m && ev.enemyHp < m.hp) {
+          m.hp = Math.max(1, ev.enemyHp);
+          m.hitFlashTimer = 0.06;
         }
         return;
       }
       if (ev.action === 'mini_kill' && typeof ev.enemyId === 'number') {
+        this.worldBossDefeatedMinionIds.add(ev.enemyId);
         const idx = this.worldBossEnemies.findIndex((en) => en.id === ev.enemyId);
         if (idx >= 0) {
           this.worldBossEnemies.splice(idx, 1);
           this.worldBossWaveMiniIds.delete(ev.enemyId);
-          this.checkKrakenSubmergeWaveClear();
+          this.checkWorldBossPhaseWaveClear();
+        }
+        return;
+      }
+      if (ev.action === 'minion_wave') {
+        if (typeof ev.arenaPlayerCount === 'number') {
+          this.worldBossArenaScalePlayers = Math.max(1, Math.min(40, Math.round(ev.arenaPlayerCount)));
+        }
+        const boss = this.findActiveWorldBossEntity();
+        if (boss) {
+          if (this.activeWorldBossId === 'iron_golem') {
+            this.spawnGolemMinionPair(boss, false);
+          } else if (this.activeWorldBossId === 'giant_spider') {
+            this.triggerSpiderCocoonWave(boss, false);
+          }
         }
         return;
       }
@@ -2582,12 +3055,157 @@ export class GameEngine {
         if (ev.bossPhase === 'FIGHT_DAZED') {
           this.worldBossPhaseState = 'DAZED';
           this.worldBossDazedTimer = 7.5;
+        } else if (ev.bossPhase === 'FIGHT_SHIELDED') {
+          this.worldBossPhaseState = 'SHIELDED';
+        } else if (ev.bossPhase === 'FIGHT_ENRAGED') {
+          this.worldBossEnraged = true;
+          this.worldBossPhaseState = 'NORMAL';
         } else if (ev.bossPhase === 'FIGHT_NORMAL') {
           this.worldBossPhaseState = 'NORMAL';
           this.worldBossDazedTimer = 0;
+        } else if (ev.bossPhase === 'SUBMERGED') {
+          const boss = this.findActiveWorldBossEntity();
+          if (boss && boss.kind === 'world_boss_kraken' && this.worldBossPhaseState !== 'SUBMERGED') {
+            this.triggerKrakenSubmergePhase(boss, false);
+          }
         }
       }
       return;
+    }
+    if (ev.type === 'instance_sync') {
+      if (ev.uid && this.accountUid && ev.uid === this.accountUid) return;
+      this.applySharedInstanceEvent(ev);
+      return;
+    }
+  }
+
+  public applySharedInstanceState(mapId: MapId, state: SharedInstanceState | null) {
+    if (!state || !isDungeonMapId(mapId)) return;
+    const prev = this.sharedInstances[mapId];
+    const isNewInstance = !prev || prev.instanceId !== state.instanceId;
+    this.sharedInstances[mapId] = state;
+
+    if (isNewInstance) {
+      this.dungeonMaps[mapId] = createDungeonMap(mapId, state.seed);
+      delete this.dungeonExitPortals[mapId];
+      this.populateDungeon(mapId, true);
+      if (this.activeMap.id === mapId) {
+        this.activeMap = this.dungeonMaps[mapId]!;
+        this.tileCacheCanvas = null;
+        const safe = findNearestWalkableTile(this.activeMap, this.px / TILE_SIZE, this.py / TILE_SIZE);
+        this.px = safe.x;
+        this.py = safe.y;
+        this.camX = this.px;
+        this.camY = this.py;
+      }
+      this.emitHud();
+      return;
+    }
+
+    // Reconcile defeated enemies, live boss HP, boss defeat, chest state & exit portal
+    const list = this.dungeonEnemies[mapId];
+    if (list) {
+      if (state.defeatedEnemyIds && state.defeatedEnemyIds.length > 0) {
+        const dead = new Set(state.defeatedEnemyIds);
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (dead.has(list[i].id)) list.splice(i, 1);
+        }
+      }
+      const boss = list.find((en) => en.isDungeonBoss);
+      if (boss) {
+        if (state.bossDefeated) {
+          const bi = list.indexOf(boss);
+          if (bi >= 0) list.splice(bi, 1);
+        } else if (typeof state.bossHp === 'number' && state.bossHp > 0 && state.bossHp < boss.hp) {
+          boss.hp = Math.max(1, state.bossHp);
+          boss.hitFlashTimer = 0.05;
+        }
+      }
+    }
+    if (state.bossDefeated) {
+      const chest = this.bossChests.find((c) => c.mapId === mapId && c.kind === 'boss');
+      if (chest) {
+        chest.locked = false;
+        if (state.chestOpened) chest.opened = true;
+      }
+      if (state.exitPortal) {
+        this.dungeonExitPortals[mapId] = state.exitPortal;
+      }
+    } else if (state.chestOpened) {
+      const chest = this.bossChests.find((c) => c.mapId === mapId && c.kind === 'boss');
+      if (chest) chest.opened = true;
+    }
+  }
+
+  private applySharedInstanceEvent(
+    ev: Extract<WorldSyncEvent, { type: 'instance_sync' }>
+  ) {
+    const mapId = ev.mapId;
+    if (!isDungeonMapId(mapId)) return;
+    if (ev.action === 'open' && typeof ev.seed === 'number') {
+      const inst: SharedInstanceState = {
+        mapId,
+        seed: ev.seed >>> 0,
+        instanceId: ev.instanceId || `inst_${Date.now()}_${ev.seed}`,
+        defeatedEnemyIds: [],
+        bossDefeated: false,
+        chestOpened: false,
+        exitPortal: null,
+        updatedAtMs: Date.now(),
+      };
+      this.applySharedInstanceState(mapId, inst);
+      return;
+    }
+    if (ev.action === 'reset') {
+      delete this.sharedInstances[mapId];
+      delete this.dungeonExitPortals[mapId];
+      return;
+    }
+    const inst = this.sharedInstances[mapId];
+    if (ev.action === 'enemy_damage' && typeof ev.enemyId === 'number' && typeof ev.hp === 'number') {
+      const en = this.dungeonEnemies[mapId]?.find((x) => x.id === ev.enemyId);
+      if (en && ev.hp < en.hp) {
+        en.hp = Math.max(1, ev.hp);
+        en.hitFlashTimer = 0.05;
+      }
+      return;
+    }
+    if (ev.action === 'enemy_kill' && typeof ev.enemyId === 'number') {
+      if (inst) {
+        const set = new Set(inst.defeatedEnemyIds ?? []);
+        set.add(ev.enemyId);
+        inst.defeatedEnemyIds = Array.from(set).slice(-128);
+      }
+      const list = this.dungeonEnemies[mapId];
+      if (list) {
+        const idx = list.findIndex((x) => x.id === ev.enemyId);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      return;
+    }
+    if (ev.action === 'boss_defeated') {
+      if (inst) {
+        inst.bossDefeated = true;
+        inst.bossHp = 0;
+        if (ev.exitPortal) inst.exitPortal = ev.exitPortal;
+      }
+      const list = this.dungeonEnemies[mapId];
+      if (list) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (list[i].isDungeonBoss) list.splice(i, 1);
+        }
+      }
+      const chest = this.bossChests.find((c) => c.mapId === mapId && c.kind === 'boss');
+      if (chest) chest.locked = false;
+      if (ev.exitPortal) {
+        this.dungeonExitPortals[mapId] = ev.exitPortal;
+      }
+      return;
+    }
+    if (ev.action === 'chest_opened') {
+      if (inst) inst.chestOpened = true;
+      const chest = this.bossChests.find((c) => c.mapId === mapId && c.kind === 'boss');
+      if (chest) chest.opened = true;
     }
   }
 
@@ -2597,10 +3215,33 @@ export class GameEngine {
     portalOrigin?: { x: number; y: number }
   ) {
     if (resetFresh) {
-      // Every fresh key unlock generates a brand-new procedural dungeon layout!
-      this.dungeonMaps[dungeonId] = createDungeonMap(dungeonId);
+      // Every fresh key unlock generates a shared procedural dungeon layout broadcast to all party/raid members!
+      const seed = (Date.now() ^ Math.floor(Math.random() * 1e9)) >>> 0;
+      const instanceId = `inst_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+      const freshState: SharedInstanceState = {
+        mapId: dungeonId,
+        seed,
+        instanceId,
+        bossDefeated: false,
+        chestOpened: false,
+        defeatedEnemyIds: [],
+        exitPortal: null,
+        updatedAtMs: Date.now(),
+      };
+      this.sharedInstances[dungeonId] = freshState;
+      this.dungeonMaps[dungeonId] = createDungeonMap(dungeonId, seed);
       delete this.dungeonExitPortals[dungeonId];
       this.populateDungeon(dungeonId, true);
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'instance_sync',
+        mapId: dungeonId,
+        action: 'open',
+        uid: this.accountUid ?? undefined,
+        instanceId,
+        seed,
+      });
+      this.persistence.onInstanceSync?.(dungeonId, freshState);
     }
     const dMap = this.getOrCreateDungeonMap(dungeonId);
     if (this.activeMap.id === 'REALM') {
@@ -2618,6 +3259,7 @@ export class GameEngine {
     this.telegraphs = [];
     this.bags = [];
     this.activeMap = this.realmMap;
+    this.persistence.onInstanceEnter?.(null);
     this.px = this.realmReturnX ?? this.realmMap.spawnX;
     this.py = this.realmReturnY ?? this.realmMap.spawnY;
     this.realmReturnX = null;
@@ -2644,6 +3286,7 @@ export class GameEngine {
     this.telegraphs = [];
     this.bags = [];
     this.activeMap = targetMap;
+    this.persistence.onInstanceEnter?.(isDungeonMapId(targetMap.id) ? targetMap.id : null);
     this.tileCacheCanvas = null;
     this.px = targetMap.spawnX;
     this.py = targetMap.spawnY;
@@ -2802,40 +3445,33 @@ export class GameEngine {
       this.spawnFloatingText(this.px, this.py - 22, 'Complete Tutorial first!', '#f87171', 1.05);
       return false;
     }
+    if (
+      opts.mapId === 'WORLD_BOSS' &&
+      this.activeMap.id !== 'WORLD_BOSS' &&
+      !this.isAdmin &&
+      this.getWorldBossArenaPlayerCount(false) >= 40
+    ) {
+      this.spawnFloatingText(this.px, this.py - 24, 'World Boss Arena is full (40/40)!', '#ef4444', 1.15);
+      return false;
+    }
     const targetMap = this.getMapById(opts.mapId);
     if (!targetMap) return false;
 
-    const minPx = TILE_SIZE * 1.5;
-    const maxPx = (targetMap.size - 1.5) * TILE_SIZE;
     let destX = targetMap.spawnX;
     let destY = targetMap.spawnY;
 
     if (opts.x !== undefined && opts.y !== undefined && Number.isFinite(opts.x) && Number.isFinite(opts.y)) {
-      destX = Math.max(minPx, Math.min(maxPx, opts.x));
-      destY = Math.max(minPx, Math.min(maxPx, opts.y));
+      const safe = findNearestWalkableTile(targetMap, opts.x / TILE_SIZE, opts.y / TILE_SIZE);
+      destX = safe.x;
+      destY = safe.y;
     } else if (opts.tx !== undefined && opts.ty !== undefined && Number.isFinite(opts.tx) && Number.isFinite(opts.ty)) {
-      const baseTx = Math.max(1, Math.min(targetMap.size - 2, Math.floor(opts.tx)));
-      const baseTy = Math.max(1, Math.min(targetMap.size - 2, Math.floor(opts.ty)));
-      destX = (baseTx + 0.5) * TILE_SIZE;
-      destY = (baseTy + 0.5) * TILE_SIZE;
-      const baseIdx = baseTy * targetMap.size + baseTx;
-      if (targetMap.solid[baseIdx] !== 0) {
-        let found = false;
-        for (let r = 1; r <= 4 && !found; r++) {
-          for (let dy = -r; dy <= r && !found; dy++) {
-            for (let dx = -r; dx <= r && !found; dx++) {
-              const cx = baseTx + dx;
-              const cy = baseTy + dy;
-              if (cx < 1 || cy < 1 || cx >= targetMap.size - 1 || cy >= targetMap.size - 1) continue;
-              if (targetMap.solid[cy * targetMap.size + cx] === 0) {
-                destX = (cx + 0.5) * TILE_SIZE;
-                destY = (cy + 0.5) * TILE_SIZE;
-                found = true;
-              }
-            }
-          }
-        }
-      }
+      const safe = findNearestWalkableTile(targetMap, opts.tx, opts.ty);
+      destX = safe.x;
+      destY = safe.y;
+    } else {
+      const safe = findNearestWalkableTile(targetMap, targetMap.spawnX / TILE_SIZE, targetMap.spawnY / TILE_SIZE);
+      destX = safe.x;
+      destY = safe.y;
     }
 
     const switchingMap = targetMap.id !== this.activeMap.id;
@@ -2851,6 +3487,7 @@ export class GameEngine {
       this.bags = [];
       this.activeMap = targetMap;
       this.tileCacheCanvas = null;
+      this.persistence.onInstanceEnter?.(isDungeonMapId(targetMap.id) ? targetMap.id : null);
     }
     this.px = destX;
     this.py = destY;
@@ -2913,6 +3550,19 @@ export class GameEngine {
         return true;
       }
       return this.useMpPotionDirect(item.healMp ?? 100);
+    }
+    if (item.goldMin !== undefined && item.goldMax !== undefined) {
+      const raw = randInt(item.goldMin, item.goldMax);
+      const rolled = Math.max(5, Math.round(raw / 5) * 5);
+      this.persistence.onGoldEarned?.(rolled, item.name);
+      retroAudio.playGoldChaChing();
+      this.spawnFloatingText(this.px, this.py - 22, `+${rolled.toLocaleString()} GOLD!`, '#facc15', 1.22);
+      this.persistence.onGameEvent?.({
+        text: `Opened ${item.name} and found ${rolled.toLocaleString()} Gold!`,
+        color: '#facc15',
+        rareDrop: true,
+      });
+      return true;
     }
     if (item.permanentStat && item.permanentAmount) {
       this.baseStats[item.permanentStat] += item.permanentAmount;
@@ -3038,12 +3688,13 @@ export class GameEngine {
 
   public unequipSlot(slot: keyof EquipmentLoadout) {
     if (this.phase !== 'PLAYING') return;
-    // Keep weapon equipped if no spare slot; allow swapping otherwise
     const item = this.equipment[slot];
     if (!item) return;
     const emptyIdx = this.inventory.findIndex((x) => x === null);
-    if (emptyIdx === -1) return;
-    if (slot === 'weapon') return; // always keep a staff in hand unless swapped
+    if (emptyIdx === -1) {
+      this.spawnFloatingText(this.px, this.py - 20, 'Inventory full!', '#f87171', 0.95);
+      return;
+    }
     this.inventory[emptyIdx] = item;
     this.equipment[slot] = null;
     const total = this.getTotalStats();
@@ -3105,7 +3756,6 @@ export class GameEngine {
     if (!equipped) return;
     const targetItem = this.inventory[invIdx];
     if (targetItem === null) {
-      if (equipSlot === 'weapon') return;
       this.inventory[invIdx] = equipped;
       this.equipment[equipSlot] = null;
     } else if (targetItem.category === equipSlot && canClassEquip(this.classId, targetItem)) {
@@ -3123,7 +3773,6 @@ export class GameEngine {
 
   public dropEquipSlot(equipSlot: keyof EquipmentLoadout) {
     if (this.phase !== 'PLAYING') return;
-    if (equipSlot === 'weapon') return;
     const item = this.equipment[equipSlot];
     if (!item) return;
     this.equipment[equipSlot] = null;
@@ -3149,7 +3798,7 @@ export class GameEngine {
     bag.items[slotIdx] = existing;
     retroAudio.playPotion();
     if (isPetEggItem(item) && item.petId) {
-      this.persistence.onPetEggAcquired?.(item.petId);
+      this.persistence.onPetEggAcquired?.(item.petId, this.lastEggDropMeta.get(item.petId));
     }
     if (bag.items.every((x) => x === null)) {
       this.bags = this.bags.filter((b) => b.id !== bag.id);
@@ -3362,7 +4011,7 @@ export class GameEngine {
       this.inventory[emptyIdx] = item;
       retroAudio.playPotion();
       if (isPetEggItem(item) && item.petId) {
-        this.persistence.onPetEggAcquired?.(item.petId);
+        this.persistence.onPetEggAcquired?.(item.petId, this.lastEggDropMeta.get(item.petId));
       }
       return { ok: true };
     }
@@ -3892,25 +4541,34 @@ export class GameEngine {
       for (let ei = enemies.length - 1; ei >= 0; ei--) {
         const e = enemies[ei];
         if (Math.hypot(e.x - tx, e.y - ty) <= radiusPx + e.radius) {
+          const isWorldBoss =
+            e.kind === 'world_boss_kraken' ||
+            e.kind === 'world_boss_golem' ||
+            e.kind === 'world_boss_spider';
           if (e.kind === 'world_boss_kraken' && this.worldBossPhaseState === 'SUBMERGED') {
             this.spawnFloatingText(e.x, e.y - 24, 'SUBMERGED!', '#38bdf8', 0.95);
             continue;
           }
-          const isCrit =
-            e.kind === 'world_boss_kraken' && this.worldBossPhaseState === 'DAZED';
+          const isCrit = isWorldBoss && this.worldBossPhaseState === 'DAZED';
+          const critMult = isCrit ? this.getWorldBossCritMultiplier() : 1;
+          const dmgMult = this.getWorldBossDamageMultiplier(e);
           const baseActual = Math.max(Math.ceil(dmgBase * 0.15), dmgBase - e.def);
-          const actualDmg = isCrit ? baseActual * 2 : baseActual;
+          const actualDmg = Math.max(1, Math.round(baseActual * critMult * dmgMult));
           e.hp -= actualDmg;
           e.hitFlashTimer = 0.1;
           this.spawnFloatingText(
             e.x,
             e.y - 16,
-            isCrit ? `CRIT -${actualDmg}!` : `-${actualDmg}`,
-            isCrit ? '#f97316' : '#34d399',
+            isCrit ? `CRIT -${actualDmg}!` : dmgMult < 1 ? `SHIELD -${actualDmg}` : `-${actualDmg}`,
+            isCrit ? '#f97316' : dmgMult < 1 ? '#fbbf24' : '#34d399',
             isCrit ? 1.25 : 1.0
           );
-          if (e.kind === 'world_boss_kraken') {
-            this.onKrakenDamaged(e, actualDmg);
+          if (isWorldBoss) {
+            this.onWorldBossDamaged(e, actualDmg);
+          } else if (e.kind === 'golem_minion' || e.kind === 'spider_minion') {
+            this.onWorldBossMinionDamaged(e);
+          } else if (e.dungeonId && e.isDungeonBoss) {
+            this.broadcastInstanceBossDamage(e);
           }
           totalHeal += ability.healAmount ?? 25;
           if (e.hp <= 0 && !e.isDummy) {
@@ -4237,7 +4895,8 @@ export class GameEngine {
       iy /= len;
 
       const cloakBonus = this.cloakTimer > 0 ? 1.25 : 1.0;
-      const tilesPerSec = (4.2 + 5.6 * (total.spd / 75)) * cloakBonus;
+      const webMult = this.webSlowTimer > 0 ? 0.45 : 1.0;
+      const tilesPerSec = (4.2 + 5.6 * (total.spd / 75)) * cloakBonus * webMult;
       const moveDist = tilesPerSec * TILE_SIZE * clampedDt;
 
       const nextX = this.px + ix * moveDist;
@@ -4308,6 +4967,63 @@ export class GameEngine {
     if (this.fireCooldown > 0) this.fireCooldown -= clampedDt;
     if (this.spellCooldown > 0) this.spellCooldown -= clampedDt;
     if (this.cloakTimer > 0) this.cloakTimer = Math.max(0, this.cloakTimer - clampedDt);
+    if (this.webSlowTimer > 0) this.webSlowTimer = Math.max(0, this.webSlowTimer - clampedDt);
+    if (this.poisonTimer > 0 && this.phase === 'PLAYING' && !this.adminGodMode) {
+      if (this.activeMap.id === 'NEXUS' || this.activeMap.id === 'VAULT' || this.activeMap.id === 'BANK' || this.activeMap.id === 'AUCTION' || this.activeMap.id === 'HOUSING') {
+        this.poisonTimer = 0;
+      } else {
+        this.poisonTimer = Math.max(0, this.poisonTimer - clampedDt);
+        this.poisonTickTimer -= clampedDt;
+        if (this.poisonTickTimer <= 0) {
+          this.poisonTickTimer = 1.0;
+          const pDmg = Math.max(
+            6,
+            Math.round(Math.max(Math.ceil(this.poisonDamage * 0.35), this.poisonDamage - Math.floor(total.def * 0.35)))
+          );
+          this.hp -= pDmg;
+          this.playerHitFlash = 0.12;
+          this.spawnFloatingText(this.px, this.py - 20, `-${pDmg} POISON`, '#84cc16', 0.96);
+          retroAudio.playPlayerHurt();
+          if (this.entityActionsEnabled) {
+            for (let k = 0; k < 4; k++) {
+              const pa = Math.random() * Math.PI * 2;
+              this.particles.push({
+                x: this.px + randRange(-6, 6),
+                y: this.py + randRange(-8, 4),
+                vx: Math.cos(pa) * 28,
+                vy: -24 - Math.random() * 26,
+                color: k % 2 === 0 ? '#a3e635' : '#4ade80',
+                size: 2.5,
+                age: 0,
+                maxAge: 0.42,
+              });
+            }
+          }
+          if (this.hp <= 0) {
+            this.hp = 0;
+            this.poisonTimer = 0;
+            this.handlePlayerDeath({
+              id: -1,
+              fromPlayer: false,
+              x: this.px,
+              y: this.py,
+              vx: 0,
+              vy: 0,
+              baseAngle: 0,
+              speed: 0,
+              age: 0,
+              maxAge: 1,
+              damage: this.poisonDamage,
+              radius: 10,
+              color: '#84cc16',
+              spriteId: 'proj_enemy',
+              sourceName: this.poisonSourceName,
+            });
+            return;
+          }
+        }
+      }
+    }
     if (this.playerHitFlash > 0) this.playerHitFlash -= clampedDt;
     if (this.teleportFlash > 0) this.teleportFlash -= clampedDt;
     if (this.shakeTimer > 0) {
@@ -4450,6 +5166,9 @@ export class GameEngine {
         this.floatingTexts.splice(i, 1);
       }
     }
+    if (this.floatingTexts.length > 70) {
+      this.floatingTexts.splice(0, this.floatingTexts.length - 70);
+    }
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.age += dt;
@@ -4460,6 +5179,9 @@ export class GameEngine {
       if (p.age >= p.maxAge) {
         this.particles.splice(i, 1);
       }
+    }
+    if (this.particles.length > 240) {
+      this.particles.splice(0, this.particles.length - 240);
     }
   }
 
@@ -4495,21 +5217,87 @@ export class GameEngine {
           tentacleIndex: tg.tentacleIndex ?? 0,
         });
         this.triggerShake(7.5, 0.18);
+      } else if (tg.kind === 'anvil' || tg.kind === 'slam') {
+        this.triggerShake(tg.kind === 'anvil' ? 9 : 7, 0.22);
+      } else if (tg.kind === 'colosseum_slam') {
+        this.golemSlamPhase = 'idle';
+        this.golemSlamTimer = 0;
+        this.golemSlamCooldown = this.worldBossEnraged ? 11.5 : 16.5;
+        this.golemStompLeg = this.golemStompLeg === 1 ? -1 : 1;
+        this.golemSlamImpactX = tg.x;
+        this.golemSlamImpactY = tg.y;
+        this.golemSlamImpactRadius = tg.radius;
+        this.golemSlamImpactMaxAge = 1.3;
+        this.golemSlamImpactTimer = this.golemSlamImpactMaxAge;
+        this.triggerShake(18, 0.62);
+        retroAudio.playWallBreak();
+        retroAudio.playSpellNova();
+        this.spawnFloatingText(tg.x, tg.y - 128, 'SEISMIC CATACLYSM!', '#fbbf24', 1.45);
+      } else if (tg.kind === 'web') {
+        this.hazardZones.push({
+          id: this.nextEntityId++,
+          mapId: tg.mapId,
+          x: tg.x,
+          y: tg.y,
+          radius: tg.radius,
+          damage: 18,
+          kind: 'web',
+          color: '#e2e8f0',
+          age: 0,
+          maxAge: 6.5,
+          tickTimer: 0.1,
+          sourceName: tg.sourceName ?? 'Brood Queen Arachna Web',
+        });
       }
       if (this.entityActionsEnabled) {
-        const count = tg.kind === 'tentacle' ? 18 : 14;
+        const count =
+          tg.kind === 'colosseum_slam'
+            ? 42
+            : tg.kind === 'tentacle' || tg.kind === 'anvil'
+            ? 18
+            : 14;
         for (let k = 0; k < count; k++) {
           const a = (k / count) * Math.PI * 2;
-          const sp = randRange(50, tg.kind === 'tentacle' ? 165 : 140);
+          const sp = randRange(
+            tg.kind === 'colosseum_slam' ? 140 : 50,
+            tg.kind === 'colosseum_slam'
+              ? 360
+              : tg.kind === 'tentacle' || tg.kind === 'anvil'
+              ? 175
+              : 140
+          );
           this.particles.push({
             x: tg.x,
             y: tg.y,
             vx: Math.cos(a) * sp,
             vy: Math.sin(a) * sp,
-            color: tg.kind === 'tentacle' && k % 2 === 0 ? '#38bdf8' : tg.color,
-            size: tg.kind === 'tentacle' ? 4 : 3,
+            color:
+              tg.kind === 'colosseum_slam'
+                ? k % 3 === 0
+                  ? '#fef08a'
+                  : k % 2 === 0
+                  ? '#f97316'
+                  : '#ef4444'
+                : tg.kind === 'tentacle' && k % 2 === 0
+                ? '#38bdf8'
+                : tg.kind === 'anvil' && k % 2 === 0
+                ? '#facc15'
+                : tg.kind === 'web' && k % 2 === 0
+                ? '#f8fafc'
+                : tg.color,
+            size:
+              tg.kind === 'colosseum_slam'
+                ? 5.5
+                : tg.kind === 'tentacle' || tg.kind === 'anvil'
+                ? 4
+                : 3,
             age: 0,
-            maxAge: tg.kind === 'tentacle' ? 0.5 : 0.4,
+            maxAge:
+              tg.kind === 'colosseum_slam'
+                ? 0.85
+                : tg.kind === 'tentacle'
+                ? 0.5
+                : 0.42,
           });
         }
       }
@@ -4581,11 +5369,33 @@ export class GameEngine {
       if (hz.tickTimer <= 0 && this.phase === 'PLAYING' && !this.adminGodMode) {
         const dist = Math.hypot(this.px - hz.x, this.py - hz.y);
         if (dist <= hz.radius + 7) {
-          hz.tickTimer = 0.48;
+          if (hz.kind === 'web') {
+            const wasWebbed = this.webSlowTimer > 0.2;
+            this.webSlowTimer = Math.max(this.webSlowTimer, 1.35);
+            if (!wasWebbed) {
+              this.spawnFloatingText(this.px, this.py - 30, 'WEBBED!', '#e2e8f0', 0.95);
+            }
+          } else if (hz.kind === 'poison') {
+            const wasPoisoned = this.poisonTimer > 0.1;
+            this.poisonTimer = 5.0;
+            this.poisonDamage = Math.max(this.poisonDamage, hz.damage || 24);
+            this.poisonSourceName = hz.sourceName || 'Poison';
+            if (!wasPoisoned) {
+              this.poisonTickTimer = 1.0;
+              this.spawnFloatingText(this.px, this.py - 34, 'POISONED (5s)!', '#a3e635', 1.05);
+            }
+          }
+          hz.tickTimer = hz.kind === 'web' ? 0.65 : 0.48;
           const dmg = Math.max(Math.ceil(hz.damage * 0.25), hz.damage - Math.floor(playerDef * 0.5));
           this.hp -= dmg;
           this.playerHitFlash = 0.14;
-          this.spawnFloatingText(this.px, this.py - 18, `-${dmg}`, hz.kind === 'poison' ? '#4ade80' : '#fb923c', 1.0);
+          this.spawnFloatingText(
+            this.px,
+            this.py - 18,
+            `-${dmg}`,
+            hz.kind === 'poison' ? '#4ade80' : hz.kind === 'web' ? '#e2e8f0' : '#fb923c',
+            1.0
+          );
           retroAudio.playPlayerHurt();
           if (this.hp <= 0) {
             this.hp = 0;
@@ -4630,7 +5440,11 @@ export class GameEngine {
         continue; // Sleep distant enemies for crisp 60fps
       }
 
-      if (e.kind === 'world_boss_kraken') {
+      if (
+        e.kind === 'world_boss_kraken' ||
+        e.kind === 'world_boss_golem' ||
+        e.kind === 'world_boss_spider'
+      ) {
         continue; // Handled directly by updateWorldBossEvent()
       }
 
@@ -4645,15 +5459,81 @@ export class GameEngine {
         let moveAng = angToPlayer;
         let moveSpeed = e.speed;
 
-        if (e.kind === 'crab' || e.kind === 'mage' || e.kind === 'medusa') {
-          // Orbit / kite around mid-range
-          if (distToPlayer < 130) moveAng = angToPlayer + Math.PI;
-          else if (distToPlayer < 220) moveAng = angToPlayer + (Math.sin(e.aiTimer * 1.4) > 0 ? Math.PI / 2 : -Math.PI / 2);
+        if (
+          e.kind === 'crab' ||
+          e.kind === 'mage' ||
+          e.kind === 'medusa' ||
+          e.kind === 'spider_minion'
+        ) {
+          // Orbit / kite around mid-range (spiderlings shoot slowing webs from afar instead of hugging)
+          const minRange = e.kind === 'spider_minion' ? 165 : 130;
+          const maxRange = e.kind === 'spider_minion' ? 255 : 220;
+          if (distToPlayer < minRange) moveAng = angToPlayer + Math.PI;
+          else if (distToPlayer < maxRange) {
+            moveAng = angToPlayer + (Math.sin(e.aiTimer * 1.4 + e.id) > 0 ? Math.PI / 2 : -Math.PI / 2);
+          }
         } else if (e.kind === 'beholder' || e.kind === 'ghost_god') {
           if (distToPlayer < 160) moveAng = angToPlayer + Math.PI * 0.65;
           else if (distToPlayer < 240) moveAng = angToPlayer + Math.PI * 0.45;
         } else if (e.kind === 'ent') {
           if (distToPlayer < 110) moveSpeed = 0;
+        }
+
+        // Special physical shadow ball throw state machine for Tutorial Demi-Boss
+        if (e.kind === 'tutorial_boss') {
+          const castPhase = e.castPhase ?? 'idle';
+          if (castPhase === 'windup') {
+            moveSpeed = 0; // Plant feet while charging shadow ball
+            e.castTimer = (e.castTimer ?? 0) - dt;
+            if ((e.castTimer ?? 0) > 0.16) {
+              e.castTargetAngle = angToPlayer;
+            }
+            if ((e.castTimer ?? 0) <= 0) {
+              const throwAng = e.castTargetAngle ?? angToPlayer;
+              const handX = e.x + Math.cos(throwAng) * 34;
+              const handY = e.y + Math.sin(throwAng) * 34;
+              this.currentFiringEnemyName = e.name;
+              e.patternStep++;
+              const isVolley = e.patternStep % 3 === 0;
+              const offsets = isVolley ? [-0.24, 0, 0.24] : [0];
+              for (const off of offsets) {
+                const spd = (isVolley ? 5.8 : 6.5) * TILE_SIZE;
+                this.projectiles.push({
+                  id: this.nextEntityId++,
+                  fromPlayer: false,
+                  x: handX,
+                  y: handY,
+                  vx: Math.cos(throwAng + off) * spd,
+                  vy: Math.sin(throwAng + off) * spd,
+                  baseAngle: throwAng + off,
+                  speed: spd,
+                  age: 0,
+                  maxAge: (11.5 * TILE_SIZE) / spd,
+                  damage: isVolley ? 15 : 20,
+                  radius: isVolley ? 10.5 : 13.5,
+                  color: '#a855f7',
+                  spriteId: 'proj_shadow_ball',
+                  sourceName: e.name,
+                });
+              }
+              retroAudio.playSpellNova();
+              e.castPhase = 'throw';
+              e.castDuration = 0.28;
+              e.castTimer = 0.28;
+              e.fireTimer = isVolley ? 1.55 : 1.25;
+            }
+          } else if (castPhase === 'throw') {
+            moveSpeed = 0;
+            e.castTimer = (e.castTimer ?? 0) - dt;
+            if ((e.castTimer ?? 0) <= 0) {
+              e.castPhase = 'idle';
+            }
+          } else if (e.fireTimer <= 0) {
+            e.castPhase = 'windup';
+            e.castDuration = 0.62;
+            e.castTimer = 0.62;
+            e.castTargetAngle = angToPlayer;
+          }
         }
 
         if (moveSpeed > 0) {
@@ -4664,7 +5544,7 @@ export class GameEngine {
         }
 
         // Bullet-hell firing patterns!
-        if (e.fireTimer <= 0) {
+        if (e.kind !== 'tutorial_boss' && e.fireTimer <= 0) {
           this.fireEnemyPattern(e, angToPlayer);
         }
       } else {
@@ -4689,7 +5569,8 @@ export class GameEngine {
     damage: number,
     color: string,
     radius = 5,
-    sourceName = this.currentFiringEnemyName
+    sourceName = this.currentFiringEnemyName,
+    extra?: { isWeb?: boolean; slowDuration?: number }
   ) {
     const spd = speedTiles * TILE_SIZE;
     this.projectiles.push({
@@ -4708,6 +5589,8 @@ export class GameEngine {
       color,
       spriteId: 'proj_enemy',
       sourceName,
+      isWeb: extra?.isWeb,
+      slowDuration: extra?.slowDuration,
     });
   }
 
@@ -4722,27 +5605,30 @@ export class GameEngine {
         this.spawnEnemyBullet(e.x, e.y, ang, 4.8, 5.5, scaleDmg(9), '#2dd4bf', 5);
         break;
       }
-      case 'tutorial_boss': {
+      case 'tutorial_elite': {
+        e.fireTimer = 1.45;
         if (e.patternStep % 2 === 0) {
-          e.fireTimer = 1.5;
+          for (let i = -1; i <= 1; i++) {
+            this.spawnEnemyBullet(e.x, e.y, ang + i * 0.28, 5.4, 6.5, scaleDmg(13), '#c084fc', 5.5);
+          }
+        } else {
           for (let i = 0; i < 6; i++) {
             this.spawnEnemyBullet(
               e.x,
               e.y,
               ang + (i * Math.PI * 2) / 6,
-              4.9,
-              6.5,
-              scaleDmg(15),
-              '#fb923c',
-              6
+              4.6,
+              5.8,
+              scaleDmg(12),
+              '#a855f7',
+              5
             );
           }
-        } else {
-          e.fireTimer = 1.3;
-          for (let i = -1; i <= 1; i++) {
-            this.spawnEnemyBullet(e.x, e.y, ang + i * 0.25, 5.8, 7.0, scaleDmg(14), '#facc15', 5);
-          }
         }
+        break;
+      }
+      case 'tutorial_boss': {
+        // Handled by physical shadow ball windup/throw state machine in updateEnemies()
         break;
       }
       case 'pirate': {
@@ -5310,6 +6196,61 @@ export class GameEngine {
         }
         break;
       }
+      case 'golem_minion': {
+        if (e.patternStep % 2 === 0) {
+          e.fireTimer = 1.45;
+          for (let i = 0; i < 4; i++) {
+            this.spawnEnemyBullet(
+              e.x,
+              e.y,
+              ang + (i * Math.PI) / 2,
+              5.6,
+              7.2,
+              scaleDmg(46),
+              i % 2 === 0 ? '#fbbf24' : '#f97316',
+              6.2
+            );
+          }
+        } else {
+          e.fireTimer = 1.15;
+          for (let i = -1; i <= 1; i++) {
+            this.spawnEnemyBullet(
+              e.x,
+              e.y,
+              ang + i * 0.18,
+              6.6,
+              7.5,
+              scaleDmg(42),
+              '#fde047',
+              5.5
+            );
+          }
+        }
+        break;
+      }
+      case 'spider_minion': {
+        if (e.patternStep % 2 === 0) {
+          e.fireTimer = 1.25;
+          for (let i = -1; i <= 1; i++) {
+            this.spawnEnemyBullet(
+              e.x,
+              e.y,
+              ang + i * 0.2,
+              6.2,
+              6.5,
+              scaleDmg(30),
+              '#f1f5f9',
+              5.6,
+              e.name,
+              { isWeb: true, slowDuration: 1.8 }
+            );
+          }
+        } else {
+          e.fireTimer = 1.05;
+          this.spawnEnemyBullet(e.x, e.y, ang, 7.2, 7.0, scaleDmg(32), '#4ade80', 5.0);
+        }
+        break;
+      }
       default:
         e.fireTimer = 2;
     }
@@ -5391,6 +6332,9 @@ export class GameEngine {
       }
 
       if (p.age >= p.maxAge) {
+        if (p.isWeb && !p.fromPlayer) {
+          this.spawnSmallWebPatch(p.x, p.y);
+        }
         this.projectiles.splice(i, 1);
         continue;
       }
@@ -5451,6 +6395,10 @@ export class GameEngine {
           if (p.hitIds?.has(e.id)) continue;
           const dist = Math.hypot(p.x - e.x, p.y - e.y);
           if (dist <= e.radius + p.radius) {
+            const isWorldBoss =
+              e.kind === 'world_boss_kraken' ||
+              e.kind === 'world_boss_golem' ||
+              e.kind === 'world_boss_spider';
             if (e.kind === 'world_boss_kraken' && this.worldBossPhaseState === 'SUBMERGED') {
               p.hitIds?.add(e.id);
               this.spawnFloatingText(e.x + randRange(-14, 14), e.y - 26, 'SUBMERGED!', '#38bdf8', 0.9);
@@ -5460,24 +6408,29 @@ export class GameEngine {
               }
               continue;
             }
-            const isCrit =
-              e.kind === 'world_boss_kraken' && this.worldBossPhaseState === 'DAZED';
+            const isCrit = isWorldBoss && this.worldBossPhaseState === 'DAZED';
+            const critMult = isCrit ? this.getWorldBossCritMultiplier() : 1;
+            const dmgMult = this.getWorldBossDamageMultiplier(e);
             const baseActual = Math.max(Math.ceil(p.damage * 0.15), p.damage - e.def);
-            const actualDmg = isCrit ? baseActual * 2 : baseActual;
+            const actualDmg = Math.max(1, Math.round(baseActual * critMult * dmgMult));
             e.hp -= actualDmg;
             e.hitFlashTimer = 0.08;
             p.hitIds?.add(e.id);
             this.spawnFloatingText(
               e.x + randRange(-10, 10),
               e.y - (isCrit ? 22 : 14),
-              isCrit ? `CRIT -${actualDmg}!` : `-${actualDmg}`,
-              isCrit ? '#f97316' : '#fde047',
+              isCrit ? `CRIT -${actualDmg}!` : dmgMult < 1 ? `SHIELD -${actualDmg}` : `-${actualDmg}`,
+              isCrit ? '#f97316' : dmgMult < 1 ? '#fbbf24' : '#fde047',
               isCrit ? 1.25 : 0.92
             );
             retroAudio.playEnemyHit();
 
-            if (e.kind === 'world_boss_kraken') {
-              this.onKrakenDamaged(e, actualDmg);
+            if (isWorldBoss) {
+              this.onWorldBossDamaged(e, actualDmg);
+            } else if (e.kind === 'golem_minion' || e.kind === 'spider_minion') {
+              this.onWorldBossMinionDamaged(e);
+            } else if (e.dungeonId && e.isDungeonBoss) {
+              this.broadcastInstanceBossDamage(e);
             }
 
             if (this.entityActionsEnabled) {
@@ -5518,6 +6471,14 @@ export class GameEngine {
           if (this.adminGodMode) {
             this.projectiles.splice(i, 1);
             continue;
+          }
+          if (p.isWeb) {
+            this.spawnSmallWebPatch(p.x, p.y);
+            const wasWebbed = this.webSlowTimer > 0.25;
+            this.webSlowTimer = Math.max(this.webSlowTimer, p.slowDuration ?? 2.2);
+            if (!wasWebbed) {
+              this.spawnFloatingText(this.px, this.py - 32, 'WEBBED!', '#e2e8f0', 1.0);
+            }
           }
           const actualDmg = Math.max(Math.ceil(p.damage * 0.15), p.damage - playerDef);
           this.hp -= actualDmg;
@@ -5566,14 +6527,42 @@ export class GameEngine {
     // Grant XP
     this.grantXp(e.xp, e.x, e.y);
 
-    // Tutorial Miniboss defeat unlocks the Main Lobby portal!
+    // Track Tutorial Crypt objectives & sync into quest progress
+    if (e.zone === 'TUTORIAL') {
+      if (e.kind === 'slime') {
+        this.tutorialMobsKilled++;
+        this.advanceQuestObjective(TUTORIAL_QUEST_ID, 'kill_mobs', 1);
+      } else if (e.kind === 'tutorial_elite') {
+        this.tutorialEliteKilled = true;
+        this.advanceQuestObjective(TUTORIAL_QUEST_ID, 'kill_elite', 1);
+        this.spawnFloatingText(e.x, e.y - 30, 'ELITE DEFEATED!', '#c084fc', 1.2);
+      }
+      this.syncTutorialGateState(true);
+    }
+
+    // Track active post-tutorial quests matching this kill
+    this.trackQuestEvent({
+      kind: 'kill',
+      zone: e.zone,
+      enemyKind: e.kind,
+      dungeonId: e.dungeonId,
+      isBoss: Boolean(e.isDungeonBoss),
+      isElderOrGuard: Boolean(e.isElder || e.isFortressGuard),
+      isGod: Boolean(e.isGod),
+    });
+
+    // Tutorial Demi-Boss defeat unlocks the Main Lobby portal!
+    if (e.kind === 'tutorial_boss') {
+      this.tutorialBossKilled = true;
+      this.advanceQuestObjective(TUTORIAL_QUEST_ID, 'kill_boss', 1);
+    }
     if (e.kind === 'tutorial_boss' && !this.tutorialCleared) {
       this.tutorialCleared = true;
       retroAudio.playLevelUp();
       this.spawnFloatingText(
         e.x,
         e.y - 34,
-        'WARDEN DEFEATED! PORTAL OPEN!',
+        'SHADOWLORD DEFEATED! PORTAL OPEN!',
         '#38bdf8',
         1.25
       );
@@ -5592,7 +6581,30 @@ export class GameEngine {
           });
         }
       }
+      this.saveActiveCharacter();
       this.emitHud();
+    }
+
+    // Sync shared dungeon/raid enemy kills across every player inside
+    if (e.dungeonId && !e.isDungeonBoss) {
+      const inst = this.sharedInstances[e.dungeonId];
+      if (inst) {
+        const set = new Set(inst.defeatedEnemyIds ?? []);
+        set.add(e.id);
+        inst.defeatedEnemyIds = Array.from(set).slice(-128);
+        this.persistence.onInstanceSync?.(e.dungeonId, {
+          defeatedEnemyIds: inst.defeatedEnemyIds,
+        });
+      }
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'instance_sync',
+        mapId: e.dungeonId,
+        action: 'enemy_kill',
+        uid: this.accountUid ?? undefined,
+        instanceId: inst?.instanceId,
+        enemyId: e.id,
+      });
     }
 
     // Dungeon Boss defeat unlocks the static Boss Chest on the altar!
@@ -5649,6 +6661,33 @@ export class GameEngine {
       }
       this.dungeonExitPortals[e.dungeonId] = exitPos;
 
+      // Broadcast boss defeat + exit portal to ALL players inside this shared instance
+      const inst = this.sharedInstances[e.dungeonId];
+      if (inst) {
+        inst.bossDefeated = true;
+        inst.bossHp = 0;
+        inst.exitPortal = exitPos;
+        const set = new Set(inst.defeatedEnemyIds ?? []);
+        set.add(e.id);
+        inst.defeatedEnemyIds = Array.from(set).slice(-128);
+        this.persistence.onInstanceSync?.(e.dungeonId, {
+          bossDefeated: true,
+          bossHp: 0,
+          exitPortal: exitPos,
+          defeatedEnemyIds: inst.defeatedEnemyIds,
+        });
+      }
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'instance_sync',
+        mapId: e.dungeonId,
+        action: 'boss_defeated',
+        uid: this.accountUid ?? undefined,
+        instanceId: inst?.instanceId,
+        enemyId: e.id,
+        exitPortal: exitPos,
+      });
+
       retroAudio.playLevelUp();
       this.spawnFloatingText(e.x, e.y - 36, 'BOSS DEFEATED! CHEST & EXIT OPEN!', '#facc15', 1.3);
       this.persistence.onGameEvent?.({
@@ -5658,56 +6697,32 @@ export class GameEngine {
       });
     }
 
-    // Mini Octopus kill during Kraken submerged wave
-    if (e.kind === 'mini_octopus' && this.worldBossWaveMiniIds.has(e.id)) {
+    // World Boss Minion / Wave Add kill sync (Mini Octopus / Golem Sentinel / Spiderling)
+    if (
+      (e.kind === 'mini_octopus' || e.kind === 'golem_minion' || e.kind === 'spider_minion') &&
+      this.worldBossWaveMiniIds.has(e.id)
+    ) {
       this.worldBossWaveMiniIds.delete(e.id);
+      this.worldBossDefeatedMinionIds.add(e.id);
       this.persistence.onWorldEvent?.({
         kind: 'world_event',
         type: 'world_boss_sync',
         action: 'mini_kill',
         uid: this.accountUid ?? undefined,
+        bossId: this.activeWorldBossId,
         enemyId: e.id,
       });
-      this.checkKrakenSubmergeWaveClear();
+      this.checkWorldBossPhaseWaveClear();
+      this.broadcastWorldBossLiveState(true);
     }
 
-    // World Boss (Abyssal Kraken) Defeated!
-    if (e.kind === 'world_boss_kraken') {
-      this.worldBossDefeated = true;
-      this.worldBossPhaseState = 'NORMAL';
-      this.worldBossDazedTimer = 0;
-      this.worldBossReturnPortalActive = true;
-      this.setWorldBossArenaGateLocked(false);
-      this.telegraphs = this.telegraphs.filter((tg) => tg.mapId !== 'WORLD_BOSS');
-      this.worldBossTentacleSlams = [];
-      this.bossChests.push({
-        id: this.nextEntityId++,
-        mapId: 'WORLD_BOSS',
-        zone: 'GODLANDS',
-        x: 55.5 * TILE_SIZE,
-        y: 29.5 * TILE_SIZE,
-        kind: 'boss',
-        minGold: 900,
-        maxGold: 1600,
-        opened: false,
-        locked: false,
-        respawnAtMs: 0,
-        label: 'Abyssal Kraken World Boss Chest',
-      });
-      retroAudio.playLevelUp();
-      this.triggerShake(10, 0.45);
-      this.spawnFloatingText(
-        e.x,
-        e.y - 44,
-        'ABYSSAL KRAKEN SLAIN! LOOT UNLOCKED!',
-        '#facc15',
-        1.45
-      );
-      this.persistence.onGameEvent?.({
-        text: `WORLD BOSS VICTORY: ${this.username} & allies defeated the Abyssal Kraken!`,
-        color: '#facc15',
-        rareDrop: true,
-      });
+    // World Boss Defeated! (Abyssal Kraken / Iron Titan Golem / Brood Queen Arachna)
+    if (
+      e.kind === 'world_boss_kraken' ||
+      e.kind === 'world_boss_golem' ||
+      e.kind === 'world_boss_spider'
+    ) {
+      this.markWorldBossDefeatedLocal(true);
     }
 
     // Roll Loot Bag / Floor Key / Housing Material Drops
@@ -5720,7 +6735,11 @@ export class GameEngine {
     const matGains: Partial<Record<MaterialId, number>> = {};
     const xpGains: Partial<Record<ProfessionId, number>> = {};
 
-    if (e.kind === 'world_boss_kraken') {
+    if (
+      e.kind === 'world_boss_kraken' ||
+      e.kind === 'world_boss_golem' ||
+      e.kind === 'world_boss_spider'
+    ) {
       matGains.boss_core = 5;
       matGains.arcane_dust = 12;
       xpGains.enchanting = 200;
@@ -5850,19 +6869,13 @@ export class GameEngine {
 
     let droppedKeyItem: ItemDefinition | null = null;
 
-    if (e.kind === 'world_boss_kraken') {
-      const rPick = pickRandom(getAllLootForTier('R'));
-      const urPick = pickRandom(getAllLootForTier('UR'));
-      if (rPick) drops.push(rPick);
-      if (urPick) drops.push(urPick);
-      if (Math.random() < 0.72) {
-        const mrPick = pickRandom(getAllLootForTier('MR'));
-        if (mrPick) drops.push(mrPick);
-      }
-      if (Math.random() < 0.45) {
-        const gPick = pickRandom(getAllLootForTier('G'));
-        if (gPick) drops.push(gPick);
-      }
+    if (
+      e.kind === 'world_boss_kraken' ||
+      e.kind === 'world_boss_golem' ||
+      e.kind === 'world_boss_spider'
+    ) {
+      // Everyone in the arena receives their own personal World Boss Chest;
+      // the killer bag grants a modest bonus + rare chance for Rare+ drops (never guaranteed!).
       const statPool = [
         getItem('stat_pot_att'),
         getItem('stat_pot_def'),
@@ -5870,9 +6883,46 @@ export class GameEngine {
         getItem('stat_pot_dex'),
       ];
       drops.push(statPool[randInt(0, statPool.length - 1)]);
-      tier = 'gold';
-      highlightTier = 'WORLD BOSS';
-    } else if (e.kind === 'mini_octopus') {
+      if (Math.random() < 0.4) {
+        const gear = pickRandom(getAllLootForTier(Math.random() < 0.4 ? 'T8' : 'T7'));
+        if (gear) drops.push(gear);
+      }
+      if (Math.random() < 0.0015) {
+        const gPick = pickRandom(getAllLootForTier('G'));
+        if (gPick) {
+          drops.push(gPick);
+          tier = 'gold';
+          highlightTier = 'GOD';
+        }
+      } else if (Math.random() < 0.004) {
+        const mrPick = pickRandom(getAllLootForTier('MR'));
+        if (mrPick) {
+          drops.push(mrPick);
+          tier = 'crimson';
+          highlightTier = 'MR';
+        }
+      } else if (Math.random() < 0.012) {
+        const urPick = pickRandom(getAllLootForTier('UR'));
+        if (urPick) {
+          drops.push(urPick);
+          tier = 'crimson';
+          highlightTier = 'UR';
+        }
+      } else if (Math.random() < 0.04) {
+        const rPick = pickRandom(getAllLootForTier('R'));
+        if (rPick) {
+          drops.push(rPick);
+          tier = 'crimson';
+          highlightTier = 'R';
+        }
+      } else {
+        tier = 'blue';
+      }
+    } else if (
+      e.kind === 'mini_octopus' ||
+      e.kind === 'golem_minion' ||
+      e.kind === 'spider_minion'
+    ) {
       if (roll < 0.08) {
         tier = 'blue';
         const picked = pickRandom(getAllLootForTier(Math.random() < 0.4 ? 'T7' : 'T6'));
@@ -5916,7 +6966,7 @@ export class GameEngine {
           tier = 'brown';
           drops.push(getItem(Math.random() < 0.5 ? 'greater_hp_potion' : 'greater_mp_potion'));
         }
-        if (Math.random() < 0.09) {
+        if (Math.random() < 0.02) {
           droppedKeyItem = getCrateKeyForDungeon(e.dungeonId);
         }
       } else {
@@ -5934,7 +6984,7 @@ export class GameEngine {
           tier = 'brown';
           drops.push(getItem(Math.random() < 0.5 ? 'hp_potion' : 'mp_potion'));
         }
-        if (Math.random() < 0.075) {
+        if (Math.random() < 0.015) {
           droppedKeyItem = getCrateKeyForDungeon(e.dungeonId);
         }
       }
@@ -5960,7 +7010,7 @@ export class GameEngine {
         }
         tier = gotGod ? 'gold' : 'crimson';
         highlightTier = gotGod ? 'G' : 'RAID';
-        if (Math.random() < 0.45) {
+        if (Math.random() < 0.14) {
           droppedKeyItem = getCrateKeyForDungeon(e.dungeonId);
         }
       } else {
@@ -5970,22 +7020,21 @@ export class GameEngine {
         if (picked) drops.push(picked);
         tier = diff >= 4 ? 'blue' : 'purple';
         highlightTier = diff >= 4 ? dTier : null;
-        if (Math.random() < 0.45) {
+        if (Math.random() < 0.15) {
           droppedKeyItem = getCrateKeyForDungeon(e.dungeonId);
         }
       }
     } else if (e.zone === 'TUTORIAL') {
-      if (e.kind === 'tutorial_boss') {
-        tier = 'purple';
-        const clsGear = getClassLootForTier(this.classId, 'T1');
-        drops.push(clsGear[0] ?? getItem('staff_t1'));
-        drops.push(getItem('hp_potion'));
-      } else if (roll < 0.72) {
+      // Tutorial regular mobs drop ONLY potions. Elite & Demi-Boss drop NO gear (claimed in Nexus).
+      if (e.kind === 'tutorial_boss' || e.kind === 'tutorial_elite') {
+        return;
+      }
+      if (roll < 0.72) {
         tier = 'brown';
         drops.push(getItem(Math.random() < 0.6 ? 'hp_potion' : 'mp_potion'));
       }
     } else if (e.zone === 'BEACH') {
-      if (roll < 0.014) {
+      if (roll < 0.004) {
         droppedKeyItem = getItem('key_cove');
       } else if (roll < 0.14) {
         tier = 'purple';
@@ -5996,7 +7045,7 @@ export class GameEngine {
         drops.push(getItem(Math.random() < 0.6 ? 'hp_potion' : 'mp_potion'));
       }
     } else if (e.zone === 'LOWLANDS') {
-      if (roll < 0.014) {
+      if (roll < 0.004) {
         droppedKeyItem = getItem('key_crypt');
       } else if (roll < 0.08) {
         tier = 'purple';
@@ -6011,7 +7060,7 @@ export class GameEngine {
         drops.push(getItem(Math.random() < 0.55 ? 'hp_potion' : 'mp_potion'));
       }
     } else if (e.zone === 'HIGHLANDS') {
-      if (roll < 0.012 * elderMult) {
+      if (roll < 0.0035 * elderMult) {
         droppedKeyItem = getItem(Math.random() < 0.7 ? 'key_lair' : 'key_forge');
       } else if (roll < 0.025 * elderMult) {
         tier = 'blue';
@@ -6037,7 +7086,7 @@ export class GameEngine {
     } else if (e.zone === 'GODLANDS') {
       // R, UR, MR, and God Set ('G') NEVER drop here — saved strictly for future Raids & scheduled World Boss!
       if (isOverlord) {
-        if (roll < 0.11) {
+        if (roll < 0.03) {
           droppedKeyItem = getItem(Math.random() < 0.45 ? 'key_sanctum' : 'key_forge');
         } else if (roll < 0.28) {
           tier = 'blue';
@@ -6065,7 +7114,7 @@ export class GameEngine {
           if (picked) drops.push(picked);
         }
       } else if (e.isFortressGuard || e.isElder) {
-        if (roll < 0.045 * elderMult) {
+        if (roll < 0.012 * elderMult) {
           droppedKeyItem = getItem(Math.random() < 0.45 ? 'key_sanctum' : 'key_forge');
         } else if (roll < 0.13) {
           tier = 'blue';
@@ -6096,7 +7145,7 @@ export class GameEngine {
           drops.push(getItem(Math.random() < 0.5 ? 'hp_potion' : 'mp_potion'));
         }
       } else {
-        if (roll < 0.022) {
+        if (roll < 0.005) {
           droppedKeyItem = getItem(Math.random() < 0.35 ? 'key_sanctum' : 'key_forge');
         } else if (roll < 0.055) {
           tier = 'blue';
@@ -6146,7 +7195,7 @@ export class GameEngine {
     const activePet = this.getEquippedPet();
     const petPotBonus = activePet?.perks.potionDropBonus ?? 0;
     const petLuckMult = activePet?.perks.luckMult ?? 0;
-    const droppedPet = rollPetEggForKill({
+    const eggRoll = rollPetEggForKill({
       kind: e.kind,
       zone: e.zone,
       dungeonId: e.dungeonId,
@@ -6156,9 +7205,14 @@ export class GameEngine {
       isElder: Boolean(e.isElder || e.isFortressGuard),
       luckMult: petLuckMult,
     });
-    if (droppedPet) {
+    if (eggRoll) {
+      const droppedPet = eggRoll.pet;
       const eggItem = getItem(droppedPet.eggItemId);
       if (eggItem) {
+        this.lastEggDropMeta.set(droppedPet.id, {
+          chanceLabel: eggRoll.chanceLabel,
+          sourceName: e.name,
+        });
         const eggBagTier: BagTier =
           droppedPet.tier === 'G' || droppedPet.tier === 'MR'
             ? 'gold'
@@ -6170,12 +7224,12 @@ export class GameEngine {
         this.spawnFloatingText(
           e.x,
           e.y - 48,
-          `${droppedPet.tier} PET EGG DROP!`,
+          `${droppedPet.tier} PET EGG DROP! (${eggRoll.chanceLabel})`,
           droppedPet.accentColor,
           1.35
         );
         this.persistence.onGameEvent?.({
-          text: `${this.username} found a ${droppedPet.eggName} from ${e.name}!`,
+          text: `${this.username} found a ${droppedPet.eggName} from ${e.name} (${eggRoll.chanceLabel})!`,
           color: droppedPet.accentColor,
           rareDrop: true,
         });
@@ -6608,6 +7662,9 @@ export class GameEngine {
   }
 
   private spawnFloatingText(x: number, y: number, text: string, color: string, scale = 1) {
+    if (this.floatingTexts.length >= 70) {
+      this.floatingTexts.shift();
+    }
     this.floatingTexts.push({
       id: this.nextEntityId++,
       x,
@@ -6621,23 +7678,269 @@ export class GameEngine {
     });
   }
 
+  private getTutorialGateRemainingCount(): number {
+    return this.tutorialEnemies.filter((e) => e.kind !== 'tutorial_boss').length;
+  }
+
+  private syncTutorialGateState(announceUnlock = true) {
+    const tiles = this.tutorialMap.arenaGateTiles ?? [];
+    if (tiles.length === 0) return;
+    const firstTile = tiles[0];
+    const wasLocked = this.tutorialMap.solid[firstTile.ty * this.tutorialMap.size + firstTile.tx] === 1;
+    const remaining = this.getTutorialGateRemainingCount();
+    const shouldLock = !this.tutorialCleared && remaining > 0;
+    for (const gt of tiles) {
+      this.tutorialMap.solid[gt.ty * this.tutorialMap.size + gt.tx] = shouldLock ? 1 : 0;
+    }
+    if (wasLocked && !shouldLock && announceUnlock) {
+      const gx = 62.5 * TILE_SIZE;
+      const gy = 35.5 * TILE_SIZE;
+      retroAudio.playLevelUp();
+      this.spawnFloatingText(gx, gy - 16, 'SANCTUM GATE UNLOCKED!', '#38bdf8', 1.3);
+      if (this.entityActionsEnabled) {
+        for (let i = 0; i < 20; i++) {
+          const a = (i / 20) * Math.PI * 2;
+          this.particles.push({
+            x: gx,
+            y: gy,
+            vx: Math.cos(a) * 95,
+            vy: Math.sin(a) * 95,
+            color: i % 2 === 0 ? '#38bdf8' : '#facc15',
+            size: 3,
+            age: 0,
+            maxAge: 0.55,
+          });
+        }
+      }
+      this.persistence.onGameEvent?.({
+        text: 'All Crypt foes defeated! The Grand Sanctum Gate is now open!',
+        color: '#38bdf8',
+        rareDrop: true,
+      });
+    }
+  }
+
   private getTutorialHint(): string {
     if (this.activeMap.id !== 'TUTORIAL') return '';
     if (this.tutorialCleared) {
-      return 'Warden defeated! Enter the glowing Lobby Portal at the east end [F]';
+      return isQuestReadyToTurnIn(this.questState, TUTORIAL_QUEST_ID)
+        ? 'Shadowlord defeated! Enter the south Sanctum Portal [F] & claim your gear in the Nexus'
+        : 'Shadowlord defeated! Enter the glowing Lobby Portal at the south end [F]';
     }
     const tx = Math.floor(this.px / TILE_SIZE);
-    const slimesLeft = this.tutorialEnemies.some((e) => e.kind === 'slime');
-    if (tx <= 13 && slimesLeft) {
-      return 'Room 1: Move east with [WASD] · Aim & Hold Left-Click to shoot';
+    const ty = Math.floor(this.py / TILE_SIZE);
+    const remainingGateFoes = this.getTutorialGateRemainingCount();
+    const eliteAlive = this.tutorialEnemies.some((e) => e.kind === 'tutorial_elite');
+    if (
+      tx <= 15 &&
+      ty >= 53 &&
+      !isQuestActive(this.questState, TUTORIAL_QUEST_ID) &&
+      !isQuestCompleted(this.questState, TUTORIAL_QUEST_ID)
+    ) {
+      return 'Speak to Elder Rowan [F] to accept your quest, then shoot through the north wall';
     }
-    if (tx <= 27 && slimesLeft) {
-      return 'Room 2: Defeat the Tutorial Slimes & dodge their teal bolts';
+    if (tx >= 49 && ty >= 36) {
+      return `Grand Sanctum: Dodge the towering Shadowlord's thrown shadow orbs! [Spacebar] for ${CLASSES[this.classId].abilityName}`;
     }
-    if (tx <= 27 && !slimesLeft) {
-      return 'Slimes cleared! Grab any potions, then head east to the Crypt Warden';
+    if (tx >= 48 && ty <= 35 && remainingGateFoes > 0) {
+      return `Sanctum Gate sealed! Defeat the remaining ${remainingGateFoes} crypt foe${remainingGateFoes === 1 ? '' : 's'} to unlock the Demi-Boss room`;
     }
-    return `Final Room: Defeat the Crypt Warden! Press [Spacebar] for ${CLASSES[this.classId].abilityName}`;
+    if (tx >= 36 && ty <= 32 && eliteAlive) {
+      return 'Vanguard Vault: Defeat the Shadow Vanguard (Elite) and guards guarding the Sanctum path!';
+    }
+    if (ty <= 26 && tx <= 32) {
+      return 'Upper Gallery: Watch for a cracked north wall hiding the Gold Treasure Chest!';
+    }
+    return `Clear all crypt alleyways (${remainingGateFoes} foes remaining) to unseal the Grand Sanctum Gate!`;
+  }
+
+  private trackQuestEvent(
+    ev:
+      | {
+          kind: 'kill';
+          zone: ZoneId;
+          enemyKind: EnemyKind;
+          dungeonId?: MapId;
+          isBoss: boolean;
+          isElderOrGuard: boolean;
+          isGod: boolean;
+        }
+      | {
+          kind: 'chest';
+          zone: ZoneId;
+          chestKind: 'world' | 'boss';
+          dungeonId?: MapId;
+        }
+  ) {
+    if (this.questState.active.length === 0) return;
+    for (const rec of this.questState.active) {
+      const def = QUEST_REGISTRY[rec.questId];
+      if (!def) continue;
+      for (const obj of def.objectives) {
+        const t = obj.track;
+        if (!t) continue;
+        if (ev.kind === 'kill' && t.event === 'kill') {
+          if (t.zones && !t.zones.includes(ev.zone)) continue;
+          if (t.dungeonIds && (!ev.dungeonId || !t.dungeonIds.includes(ev.dungeonId))) continue;
+          if (t.enemyKinds && !t.enemyKinds.includes(ev.enemyKind)) continue;
+          if (t.requireBoss && !ev.isBoss) continue;
+          if (t.requireElderOrGuard && !ev.isElderOrGuard) continue;
+          if (t.requireGod && !ev.isGod) continue;
+          this.advanceQuestObjective(def.id, obj.id, 1);
+        } else if (ev.kind === 'chest' && t.event === 'chest') {
+          if (t.chestKinds && !t.chestKinds.includes(ev.chestKind)) continue;
+          if (t.zones && !t.zones.includes(ev.zone)) continue;
+          if (t.dungeonIds && (!ev.dungeonId || !t.dungeonIds.includes(ev.dungeonId))) continue;
+          this.advanceQuestObjective(def.id, obj.id, 1);
+        }
+      }
+    }
+  }
+
+  public acceptQuest(questId: string): boolean {
+    const def = QUEST_REGISTRY[questId];
+    if (!def) return false;
+    if (isQuestActive(this.questState, questId)) return false;
+    if (!def.repeatable && isQuestCompleted(this.questState, questId)) {
+      return false;
+    }
+    if (this.questState.active.length >= MAX_ACTIVE_QUESTS) {
+      this.notifyAction(`Quest Log full (${MAX_ACTIVE_QUESTS}/${MAX_ACTIVE_QUESTS})!`, '#f87171');
+      return false;
+    }
+    const progress: Record<string, number> = {};
+    for (const o of def.objectives) {
+      progress[o.id] = 0;
+    }
+    // Sync any progress already earned inside the Tutorial Crypt so players cannot soft-lock
+    if (questId === TUTORIAL_QUEST_ID) {
+      progress['kill_mobs'] = Math.min(
+        def.objectives.find((o) => o.id === 'kill_mobs')?.target ?? 20,
+        this.tutorialMobsKilled
+      );
+      progress['loot_chest'] = this.tutorialChestLooted ? 1 : 0;
+      progress['kill_elite'] = this.tutorialEliteKilled ? 1 : 0;
+      progress['kill_boss'] = this.tutorialBossKilled || this.tutorialCleared ? 1 : 0;
+    }
+    this.questState = {
+      active: [
+        ...this.questState.active,
+        { questId: def.id, progress, acceptedAtMs: Date.now() },
+      ],
+      completedIds: [...this.questState.completedIds],
+      repeatCount: this.questState.repeatCount ?? 0,
+    };
+    retroAudio.playLootDrop(true);
+    this.spawnFloatingText(this.px, this.py - 28, `QUEST ACCEPTED`, '#facc15', 1.15);
+    this.persistence.onGameEvent?.({
+      text: `Quest Accepted: ${def.title}`,
+      color: '#facc15',
+    });
+    this.saveActiveCharacter();
+    this.emitHud();
+    return true;
+  }
+
+  private advanceQuestObjective(questId: string, objectiveId: string, delta: number) {
+    const def = QUEST_REGISTRY[questId];
+    const rec = this.questState.active.find((q) => q.questId === questId);
+    if (!def || !rec) return;
+    const obj = def.objectives.find((o) => o.id === objectiveId);
+    if (!obj) return;
+    const prev = rec.progress[objectiveId] ?? 0;
+    const next = Math.max(0, Math.min(obj.target, prev + delta));
+    if (next === prev) return;
+    rec.progress[objectiveId] = next;
+    const allDone = def.objectives.every((o) => (rec.progress[o.id] ?? 0) >= o.target);
+    if (allDone) {
+      retroAudio.playLevelUp();
+      this.spawnFloatingText(this.px, this.py - 32, 'QUEST READY TO TURN IN!', '#facc15', 1.2);
+      this.persistence.onGameEvent?.({
+        text: `Quest Ready: Return to ${def.turnInName} to claim your reward!`,
+        color: '#facc15',
+      });
+    }
+    this.saveActiveCharacter();
+    this.emitHud();
+  }
+
+  public claimQuestReward(
+    questId: string,
+    choices?: { weaponId?: string; armorId?: string; abilityId?: string }
+  ): boolean {
+    const def = QUEST_REGISTRY[questId];
+    if (!def || !isQuestReadyToTurnIn(this.questState, questId)) return false;
+
+    const grantedItems: ItemDefinition[] = [];
+    if (def.reward.kind === 't1_starter_choice') {
+      const ids = [choices?.weaponId, choices?.armorId, choices?.abilityId].filter(
+        (id): id is string => typeof id === 'string' && id.length > 0
+      );
+      if (ids.length !== 3) return false;
+      for (const id of ids) {
+        const item = getItem(id);
+        if (!item) return false;
+        grantedItems.push(item);
+      }
+      const sack = getItem(def.reward.goldSackId);
+      if (sack) grantedItems.push(sack);
+    } else if (def.reward.kind === 'smart_upgrade_and_sack') {
+      const upgrade = computeSmartGearUpgradeReward(
+        this.classId,
+        this.equipment,
+        def.reward.difficulty
+      );
+      grantedItems.push(upgrade.rewardItem);
+      const sack = getItem(def.reward.goldSackId);
+      if (sack) grantedItems.push(sack);
+    } else if (def.reward.kind === 'items') {
+      for (const id of def.reward.itemIds) {
+        const item = getItem(id);
+        if (item) grantedItems.push(item);
+      }
+    } else if (def.reward.kind === 'gold') {
+      this.persistence.onGoldEarned?.(def.reward.amount, def.title);
+    }
+
+    // Deliver all reward items safely: prefer free inventory slots; if full, place in bag at feet so nothing is lost.
+    const overflow: ItemDefinition[] = [];
+    for (const item of grantedItems) {
+      const emptyIdx = this.inventory.findIndex((s) => s === null);
+      if (emptyIdx >= 0) {
+        this.inventory[emptyIdx] = item;
+      } else {
+        overflow.push(item);
+      }
+    }
+    if (overflow.length > 0) {
+      this.spawnLootBag(this.px, this.py + 14, 'purple', overflow);
+    }
+
+    const nextCompletedIds = def.repeatable
+      ? [...this.questState.completedIds]
+      : this.questState.completedIds.includes(questId)
+      ? [...this.questState.completedIds]
+      : [...this.questState.completedIds, questId];
+
+    this.questState = {
+      active: this.questState.active.filter((q) => q.questId !== questId),
+      completedIds: nextCompletedIds,
+      repeatCount: (this.questState.repeatCount ?? 0) + (def.repeatable ? 1 : 0),
+    };
+
+    retroAudio.playLevelUp();
+    this.spawnFloatingText(this.px, this.py - 32, 'QUEST COMPLETED!', '#facc15', 1.3);
+    const rewardSummary = grantedItems.map((it) => it.name).join(' + ');
+    this.persistence.onGameEvent?.({
+      text: rewardSummary
+        ? `Quest Completed (${def.title}): Received ${rewardSummary}!`
+        : `Quest Completed: ${def.title}!`,
+      color: '#4ade80',
+      rareDrop: true,
+    });
+    this.saveActiveCharacter();
+    this.emitHud();
+    return true;
   }
 
   public emitHud() {
@@ -6683,6 +7986,9 @@ export class GameEngine {
       tutorialCleared: this.tutorialCleared,
       tutorialHint: this.getTutorialHint(),
       cloaked: this.cloakTimer > 0,
+      webbed: this.webSlowTimer > 0,
+      poisoned: this.poisonTimer > 0,
+      poisonSeconds: this.poisonTimer > 0 ? Math.ceil(this.poisonTimer) : 0,
       remoteVitals: Array.from(this.remotePlayers.values())
         .filter((rp) => Boolean(rp.uid) && rp.uid !== this.accountUid)
         .map((rp) => ({
@@ -6701,6 +8007,7 @@ export class GameEngine {
       worldBoss: this.computeWorldBossHudState(),
       keyPouch: [...this.keyPouch],
       equippedPetId: this.equippedPetId,
+      questState: cloneQuestState(this.questState),
     });
   }
 
@@ -6928,21 +8235,97 @@ export class GameEngine {
       const fade = Math.min(1, Math.max(0.18, (hz.maxAge - hz.age) / 1.2));
       ctx.save();
       ctx.globalAlpha = fade;
-      ctx.fillStyle =
-        hz.kind === 'poison'
-          ? `rgba(34, 197, 94, ${0.24 * pulse})`
-          : `rgba(249, 115, 22, ${0.26 * pulse})`;
-      ctx.beginPath();
-      ctx.arc(hsc.x + shakeX, hsc.y + shakeY, hz.radius, 0, Math.PI * 2);
-      ctx.fill();
+      if (hz.kind === 'web') {
+        const cx = hsc.x + shakeX;
+        const cy = hsc.y + shakeY;
+        ctx.fillStyle = `rgba(226, 232, 240, ${0.22 * pulse})`;
+        ctx.beginPath();
+        ctx.arc(cx, cy, hz.radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.78)';
+        ctx.lineWidth = 1.5;
+        for (let s = 0; s < 8; s++) {
+          const sa = (s * Math.PI) / 4;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cx + Math.cos(sa) * hz.radius, cy + Math.sin(sa) * hz.radius);
+          ctx.stroke();
+        }
+        for (const ring of [0.38, 0.68, 0.96]) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, hz.radius * ring, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else if (hz.kind === 'poison') {
+        const cx = hsc.x + shakeX;
+        const cy = hsc.y + shakeY;
+        const r = hz.radius;
+        // Murky bubbling acid pool base
+        const pGrad = ctx.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
+        pGrad.addColorStop(0, `rgba(132, 204, 22, ${0.42 * pulse})`);
+        pGrad.addColorStop(0.55, `rgba(22, 163, 74, ${0.38 * pulse})`);
+        pGrad.addColorStop(1, 'rgba(20, 83, 45, 0.22)');
+        ctx.fillStyle = pGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fill();
 
-      ctx.strokeStyle = hz.kind === 'poison' ? '#4ade80' : '#fb923c';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.arc(hsc.x + shakeX, hsc.y + shakeY, hz.radius, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
+        // Wobbling organic toxic outer rim
+        ctx.strokeStyle = `rgba(163, 230, 53, ${0.68 * pulse})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        const segs = 14;
+        for (let s = 0; s <= segs; s++) {
+          const sa = (s / segs) * Math.PI * 2;
+          const wob = Math.sin(this.animTime * 4.2 + sa * 3 + hz.id) * 2.5;
+          const rx = cx + Math.cos(sa) * (r + wob);
+          const ry = cy + Math.sin(sa) * (r + wob);
+          if (s === 0) ctx.moveTo(rx, ry);
+          else ctx.lineTo(rx, ry);
+        }
+        ctx.closePath();
+        ctx.stroke();
+
+        // Animated rising & popping poison bubbles (deterministic, zero allocs)
+        for (let b = 0; b < 9; b++) {
+          const seed = hz.id * 17 + b * 31;
+          const bCycle = (this.animTime * (0.9 + (b % 3) * 0.25) + (seed % 100) / 100) % 1;
+          const ba = ((seed * 2.39996) % (Math.PI * 2));
+          const bd = ((seed % 73) / 73) * r * 0.72;
+          const bx = cx + Math.cos(ba) * bd;
+          const by = cy + Math.sin(ba) * bd - bCycle * 5;
+          const maxBr = 2.6 + (b % 3) * 1.9;
+          const br = bCycle < 0.8 ? maxBr * (0.3 + (bCycle / 0.8) * 0.7) : maxBr * (1 + (bCycle - 0.8) * 1.4);
+          const bAlpha = bCycle < 0.8 ? 0.88 : Math.max(0, 1 - (bCycle - 0.8) * 5);
+          ctx.fillStyle = `rgba(163, 230, 53, ${0.42 * bAlpha})`;
+          ctx.strokeStyle = `rgba(217, 249, 157, ${0.9 * bAlpha})`;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.arc(bx, by, br, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          // Tiny glossy bubble highlight dot
+          if (bCycle < 0.75) {
+            ctx.fillStyle = `rgba(247, 254, 231, ${0.85 * bAlpha})`;
+            ctx.beginPath();
+            ctx.arc(bx - br * 0.3, by - br * 0.3, Math.max(0.8, br * 0.24), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      } else {
+        ctx.fillStyle = `rgba(249, 115, 22, ${0.26 * pulse})`;
+        ctx.beginPath();
+        ctx.arc(hsc.x + shakeX, hsc.y + shakeY, hz.radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#fb923c';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.arc(hsc.x + shakeX, hsc.y + shakeY, hz.radius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
       ctx.restore();
     }
 
@@ -6951,6 +8334,72 @@ export class GameEngine {
       const tsc = this.worldToScreen(tg.x, tg.y);
       const progress = Math.min(1, tg.age / tg.duration);
       ctx.save();
+      if (tg.kind === 'colosseum_slam') {
+        const cx = tsc.x + shakeX;
+        const cy = tsc.y + shakeY;
+        const pulse = 0.72 + Math.sin(this.animTime * (8 + progress * 18)) * 0.28;
+        // Bold molten danger fill intensifying as the stomp charges up
+        const blastGrad = ctx.createRadialGradient(cx, cy, 18, cx, cy, tg.radius);
+        blastGrad.addColorStop(0, `rgba(254, 240, 138, ${0.14 + progress * 0.34})`);
+        blastGrad.addColorStop(0.55, `rgba(249, 115, 22, ${0.14 + progress * 0.24})`);
+        blastGrad.addColorStop(0.92, `rgba(220, 38, 38, ${0.26 + progress * 0.26})`);
+        blastGrad.addColorStop(1, `rgba(254, 226, 226, ${0.52 * pulse})`);
+        ctx.fillStyle = blastGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, tg.radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp safe-edge outer perimeter ring so players know exact escape line
+        ctx.strokeStyle = progress > 0.72 ? '#fef08a' : '#ef4444';
+        ctx.lineWidth = progress > 0.72 ? 5.5 : 4;
+        ctx.setLineDash([18, 10]);
+        ctx.lineDashOffset = -this.animTime * 48;
+        ctx.beginPath();
+        ctx.arc(cx, cy, tg.radius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Expanding molten timing ring racing from center to outer edge
+        const expandR = tg.radius * Math.pow(progress, 0.92);
+        ctx.strokeStyle = `rgba(254, 240, 138, ${0.55 + progress * 0.45})`;
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, expandR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Subtle outer green-tinted safe-rim guide arc
+        ctx.strokeStyle = 'rgba(74, 222, 128, 0.42)';
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([10, 14]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, tg.radius + 14, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Radiating fracture warning spokes
+        ctx.strokeStyle = `rgba(251, 146, 60, ${0.24 + progress * 0.4})`;
+        ctx.lineWidth = 2;
+        for (let s = 0; s < 12; s++) {
+          const sa = (s * Math.PI * 2) / 12 + this.animTime * 0.14;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(sa) * 48, cy + Math.sin(sa) * 48);
+          ctx.lineTo(cx + Math.cos(sa) * tg.radius, cy + Math.sin(sa) * tg.radius);
+          ctx.stroke();
+        }
+        // Impact countdown label near top/bottom edge so visible regardless of camera offset
+        const secsLeft = Math.max(0.1, tg.duration - tg.age).toFixed(1);
+        this.drawOutlinedText(
+          ctx,
+          `RUN TO EDGE! STOMP IN ${secsLeft}s`,
+          cx,
+          cy - Math.min(tg.radius - 28, 178),
+          progress > 0.72 ? '#fef08a' : '#fca5a5',
+          'bold 14px ui-monospace, monospace'
+        );
+        ctx.restore();
+        continue;
+      }
+
       ctx.fillStyle = 'rgba(220, 38, 38, 0.16)';
       ctx.beginPath();
       ctx.arc(tsc.x + shakeX, tsc.y + shakeY, tg.radius, 0, Math.PI * 2);
@@ -7008,6 +8457,56 @@ export class GameEngine {
           ctx.lineTo(tsc.x + Math.cos(ca) * (tg.radius + 6) + shakeX, tsc.y + Math.sin(ca) * (tg.radius + 6) + shakeY);
           ctx.stroke();
         }
+      }
+      ctx.restore();
+    }
+
+    // Active Iron Titan Golem colossal blowing shockwave blast
+    if (this.activeMap.id === 'WORLD_BOSS' && this.golemSlamImpactTimer > 0) {
+      const s = 1 - this.golemSlamImpactTimer / this.golemSlamImpactMaxAge;
+      const alpha = Math.max(0, 1 - s);
+      const isc = this.worldToScreen(this.golemSlamImpactX, this.golemSlamImpactY);
+      const ix = isc.x + shakeX;
+      const iy = isc.y + shakeY;
+      const rMax = this.golemSlamImpactRadius;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      // Blazing shockwave blast fill
+      const blastFill = ctx.createRadialGradient(ix, iy, rMax * s * 0.25, ix, iy, rMax * (0.28 + s * 0.85));
+      blastFill.addColorStop(0, 'rgba(254, 249, 195, 0)');
+      blastFill.addColorStop(0.55, `rgba(249, 115, 22, ${0.42 * alpha})`);
+      blastFill.addColorStop(0.84, `rgba(254, 240, 138, ${0.72 * alpha})`);
+      blastFill.addColorStop(1, 'rgba(239, 68, 68, 0)');
+      ctx.fillStyle = blastFill;
+      ctx.beginPath();
+      ctx.arc(ix, iy, rMax * (0.28 + s * 0.85), 0, Math.PI * 2);
+      ctx.fill();
+
+      // Primary heavy molten ring
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = Math.max(2, 16 * (1 - s * 0.72));
+      ctx.beginPath();
+      ctx.arc(ix, iy, rMax * (0.14 + s * 0.94), 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Secondary trailing crimson-orange shockwave
+      ctx.strokeStyle = '#ea580c';
+      ctx.lineWidth = Math.max(1.5, 9 * (1 - s * 0.65));
+      ctx.beginPath();
+      ctx.arc(ix, iy, rMax * (0.06 + s * 0.76), 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Jagged glowing molten fissure cracks radiating from impact foot
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 3.2 * (1 - s * 0.45);
+      for (let c = 0; c < 10; c++) {
+        const ca = (c / 10) * Math.PI * 2 + 0.22;
+        const cr = rMax * (0.28 + s * 0.56);
+        ctx.beginPath();
+        ctx.moveTo(ix, iy);
+        ctx.lineTo(ix + Math.cos(ca + 0.1) * cr * 0.52, iy + Math.sin(ca + 0.1) * cr * 0.52);
+        ctx.lineTo(ix + Math.cos(ca) * cr, iy + Math.sin(ca) * cr);
+        ctx.stroke();
       }
       ctx.restore();
     }
@@ -7248,15 +8747,32 @@ export class GameEngine {
       }
     }
 
-    // Massive World Boss Gate on the southern Realm Beach
-    if (this.activeMap.id === 'REALM' && this.realmMap.worldBossGate) {
-      const gate = this.realmMap.worldBossGate;
-      if (Math.abs(gate.x - this.camX) <= diag + 90 && Math.abs(gate.y - this.camY) <= diag + 90) {
-        const gsc = this.worldToScreen(gate.x, gate.y);
-        const wb = this.computeWorldBossHudState();
+    // Massive World Boss Gates across the Realm (Kraken Beach, Iron Colosseum, Spider Lair)
+    if (this.activeMap.id === 'REALM') {
+      const gates = this.realmMap.worldBossGates ?? {};
+      const wb = this.computeWorldBossHudState();
+      for (const bid of ['kraken', 'iron_golem', 'giant_spider'] as WorldBossId[]) {
+        const gate = gates[bid];
+        if (!gate) continue;
+        if (Math.abs(gate.x - this.camX) <= diag + 110 && Math.abs(gate.y - this.camY) <= diag + 110) {
+          const gsc = this.worldToScreen(gate.x, gate.y);
+          drawables.push({
+            sy: gsc.y + 10,
+            draw: () => this.renderWorldBossGate(ctx, gsc.x + shakeX, gsc.y + shakeY, bid, wb),
+          });
+        }
+      }
+    }
+
+    // Sealed Sanctum Gate inside TUTORIAL map
+    if (this.activeMap.id === 'TUTORIAL' && !this.tutorialCleared) {
+      const gx = 62.5 * TILE_SIZE;
+      const gy = 35.5 * TILE_SIZE;
+      if (Math.abs(gx - this.camX) <= diag + 120 && Math.abs(gy - this.camY) <= diag + 120) {
+        const gsc = this.worldToScreen(gx, gy);
         drawables.push({
-          sy: gsc.y + 10,
-          draw: () => this.renderBeachWorldBossGate(ctx, gsc.x + shakeX, gsc.y + shakeY, wb),
+          sy: gsc.y + 8,
+          draw: () => this.renderTutorialGateBarrier(ctx, gsc.x + shakeX, gsc.y + shakeY),
         });
       }
     }
@@ -7487,6 +9003,65 @@ export class GameEngine {
             '#f8fafc',
             'bold 11px ui-monospace, monospace'
           );
+
+          // Overhead bobbing quest marker (! available / ? turn-in ready / muted ? in progress)
+          if (npc.questId) {
+            const qId = npc.questId;
+            let marker: '!' | '?' | null = null;
+            let markerColor = '#facc15';
+            if (
+              npc.actionId === 'quest_tutorial_start' &&
+              !isQuestActive(this.questState, qId) &&
+              !isQuestCompleted(this.questState, qId)
+            ) {
+              marker = '!';
+              markerColor = '#facc15';
+            } else if (npc.actionId === 'quest_nexus_turnin') {
+              const anyReady = this.questState.active.some(
+                (q) =>
+                  QUEST_REGISTRY[q.questId]?.turnInNpcId === 'quest_nexus_turnin' &&
+                  isQuestReadyToTurnIn(this.questState, q.questId)
+              );
+              const tutorialDoneOrSkipped =
+                this.tutorialCleared || isQuestCompleted(this.questState, TUTORIAL_QUEST_ID);
+              const tutorialStillActive = isQuestActive(this.questState, TUTORIAL_QUEST_ID);
+              if (anyReady) {
+                marker = '?';
+                markerColor = '#facc15';
+              } else if (tutorialStillActive) {
+                marker = '?';
+                markerColor = '#94a3b8';
+              } else if (tutorialDoneOrSkipped && this.questState.active.length < MAX_ACTIVE_QUESTS) {
+                marker = '!';
+                markerColor = '#facc15';
+              } else if (
+                this.questState.active.some(
+                  (q) => QUEST_REGISTRY[q.questId]?.turnInNpcId === 'quest_nexus_turnin'
+                )
+              ) {
+                marker = '?';
+                markerColor = '#94a3b8';
+              }
+            }
+            if (marker) {
+              const mbob = Math.sin(this.animTime * 4.5) * 3;
+              const my = sc.y - 46 + mbob;
+              ctx.save();
+              ctx.fillStyle = markerColor === '#facc15' ? 'rgba(250, 204, 21, 0.22)' : 'rgba(148, 163, 184, 0.16)';
+              ctx.beginPath();
+              ctx.arc(sc.x, my - 4, 11, 0, Math.PI * 2);
+              ctx.fill();
+              this.drawOutlinedText(
+                ctx,
+                marker,
+                sc.x,
+                my + 4,
+                markerColor,
+                '900 22px ui-monospace, monospace'
+              );
+              ctx.restore();
+            }
+          }
         },
       });
     }
@@ -7534,11 +9109,23 @@ export class GameEngine {
     // Enemies
     const enemies = this.getActiveEnemies();
     for (const e of enemies) {
-      if (e.kind === 'world_boss_kraken') {
+      if (
+        e.kind === 'world_boss_kraken' ||
+        e.kind === 'world_boss_golem' ||
+        e.kind === 'world_boss_spider'
+      ) {
         const ksc = this.worldToScreen(e.x, e.y);
         drawables.push({
           sy: ksc.y + 20,
-          draw: () => this.renderWorldBossKraken(ctx, e, shakeX, shakeY),
+          draw: () => {
+            if (e.kind === 'world_boss_golem') {
+              this.renderWorldBossGolem(ctx, e, shakeX, shakeY);
+            } else if (e.kind === 'world_boss_spider') {
+              this.renderWorldBossSpider(ctx, e, shakeX, shakeY);
+            } else {
+              this.renderWorldBossKraken(ctx, e, shakeX, shakeY);
+            }
+          },
         });
         continue;
       }
@@ -7546,36 +9133,122 @@ export class GameEngine {
       const sc = this.worldToScreen(e.x, e.y);
       const sprite = this.sprites.canvases[e.spriteId];
       const isBoss = e.kind === 'tutorial_boss' || Boolean(e.isDungeonBoss);
-      const size = isBoss ? 42 : e.isElder ? 40 : e.isGod ? 36 : 30;
+      const isTutorialElite = e.kind === 'tutorial_elite';
+      const isWbMinion =
+        e.kind === 'golem_minion' || e.kind === 'spider_minion' || e.kind === 'mini_octopus';
+      const size =
+        e.kind === 'golem_minion'
+          ? 58
+          : e.kind === 'spider_minion' || e.kind === 'mini_octopus'
+          ? 48
+          : e.kind === 'tutorial_boss'
+          ? 98
+          : isBoss
+          ? 42
+          : isTutorialElite
+          ? 44
+          : e.isElder
+          ? 40
+          : e.isGod
+          ? 36
+          : 30;
       drawables.push({
         sy: sc.y,
         draw: () => {
-          // Ground shadow / Elder golden aura
-          if (e.isElder || e.isDungeonBoss) {
+          // Ground shadow / Elder golden aura / Shadowlord massive violet rune aura
+          if (e.kind === 'tutorial_boss') {
+            ctx.fillStyle = 'rgba(139, 92, 246, 0.28)';
+            ctx.beginPath();
+            ctx.ellipse(sc.x + shakeX, sc.y + size * 0.36 + shakeY, size * 0.56, 15, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(232, 121, 249, 0.55)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.ellipse(sc.x + shakeX, sc.y + size * 0.36 + shakeY, size * 0.44, 10, 0, 0, Math.PI * 2);
+            ctx.stroke();
+          } else if (isTutorialElite) {
+            ctx.fillStyle = 'rgba(192, 132, 252, 0.24)';
+            ctx.beginPath();
+            ctx.ellipse(sc.x + shakeX, sc.y + size * 0.34 + shakeY, size * 0.52, 8, 0, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (e.isElder || e.isDungeonBoss) {
             ctx.fillStyle = e.isDungeonBoss ? 'rgba(248, 113, 113, 0.24)' : 'rgba(250, 204, 21, 0.22)';
             ctx.beginPath();
             ctx.ellipse(sc.x + shakeX, sc.y + size * 0.34 + shakeY, size * 0.48, 7, 0, 0, Math.PI * 2);
             ctx.fill();
           }
           if (this.showShadows) {
-            ctx.fillStyle = 'rgba(0,0,0,0.35)';
+            ctx.fillStyle = 'rgba(0,0,0,0.38)';
             ctx.beginPath();
-            ctx.ellipse(sc.x + shakeX, sc.y + size * 0.36 + shakeY, size * 0.34, 5, 0, 0, Math.PI * 2);
+            ctx.ellipse(sc.x + shakeX, sc.y + size * 0.38 + shakeY, size * 0.36, e.kind === 'tutorial_boss' ? 9 : 5, 0, 0, Math.PI * 2);
             ctx.fill();
           }
 
           if (sprite) {
             const rx = Math.round(sc.x + shakeX);
             const ry = Math.round(sc.y + shakeY);
-            if (e.facing < 0) {
-              ctx.save();
-              ctx.translate(rx, ry);
-              ctx.scale(-1, 1);
-              ctx.drawImage(sprite, -size / 2, -size / 2, size, size);
-              ctx.restore();
-            } else {
-              ctx.drawImage(sprite, rx - size / 2, ry - size / 2, size, size);
+            const isCastingBoss = e.kind === 'tutorial_boss' && (e.castPhase === 'windup' || e.castPhase === 'throw');
+            const castTilt =
+              e.kind === 'tutorial_boss'
+                ? e.castPhase === 'windup'
+                  ? -0.18 * (1 - Math.max(0, (e.castTimer ?? 0) / Math.max(0.1, e.castDuration ?? 0.6))) * (e.facing < 0 ? -1 : 1)
+                  : e.castPhase === 'throw'
+                  ? 0.24 * (e.facing < 0 ? -1 : 1)
+                  : 0
+                : 0;
+            const castLift = e.kind === 'tutorial_boss' && e.castPhase === 'windup' ? -7 : 0;
+
+            ctx.save();
+            ctx.translate(rx, ry + castLift);
+            if (castTilt !== 0) ctx.rotate(castTilt);
+            if (e.facing < 0) ctx.scale(-1, 1);
+            ctx.drawImage(sprite, -size / 2, -size / 2, size, size);
+            ctx.restore();
+
+            // Physical towering throwing arm & growing shadow ball telegraph for Hollow Shadowlord!
+            if (isCastingBoss) {
+              const ang = e.castTargetAngle ?? (e.facing < 0 ? Math.PI : 0);
+              const total = Math.max(0.1, e.castDuration ?? 0.6);
+              const rem = Math.max(0, e.castTimer ?? 0);
+              const prog = 1 - rem / total;
+              const shoulderX = rx + Math.cos(ang + Math.PI * 0.35) * 20;
+              const shoulderY = ry - 8 + castLift;
+              const reach = e.castPhase === 'windup' ? -18 - prog * 12 : 30 + prog * 18;
+              const handX = rx + Math.cos(ang) * reach;
+              const handY = ry - 12 + castLift + Math.sin(ang) * reach;
+
+              // Cloaked throwing arm
+              ctx.strokeStyle = '#312e81';
+              ctx.lineWidth = 12;
+              ctx.lineCap = 'round';
+              ctx.beginPath();
+              ctx.moveTo(shoulderX, shoulderY);
+              ctx.lineTo(handX, handY);
+              ctx.stroke();
+              ctx.strokeStyle = '#7c3aed';
+              ctx.lineWidth = 5;
+              ctx.beginPath();
+              ctx.moveTo(shoulderX, shoulderY);
+              ctx.lineTo(handX, handY);
+              ctx.stroke();
+
+              // Growing shadow ball held in hand during windup
+              if (e.castPhase === 'windup') {
+                const orbR = 7 + prog * 13;
+                ctx.fillStyle = 'rgba(168, 85, 247, 0.42)';
+                ctx.beginPath();
+                ctx.arc(handX, handY, orbR + 8, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#09090b';
+                ctx.beginPath();
+                ctx.arc(handX, handY, orbR, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.strokeStyle = '#e879f9';
+                ctx.lineWidth = 2.4;
+                ctx.stroke();
+              }
             }
+
             if (this.entityActionsEnabled && e.hitFlashTimer > 0) {
               ctx.fillStyle = 'rgba(255,255,255,0.48)';
               ctx.beginPath();
@@ -7585,20 +9258,31 @@ export class GameEngine {
           }
 
           if (isBoss || e.isElder) {
-            const label = e.name.toUpperCase();
+            const label = e.kind === 'tutorial_elite' ? `ELITE · ${e.name.toUpperCase()}` : e.name.toUpperCase();
             this.drawOutlinedText(
               ctx,
               label,
               sc.x + shakeX,
-              sc.y - 26 + shakeY,
-              e.isDungeonBoss ? '#fca5a5' : '#facc15',
-              'bold 11px ui-monospace, monospace'
+              sc.y - (e.kind === 'tutorial_boss' ? 58 : 28) + shakeY,
+              e.kind === 'tutorial_boss' ? '#e879f9' : e.kind === 'tutorial_elite' ? '#c084fc' : e.isDungeonBoss ? '#fca5a5' : '#facc15',
+              e.kind === 'tutorial_boss' ? 'bold 13px ui-monospace, monospace' : 'bold 11px ui-monospace, monospace'
             );
           }
 
-          // Enemy HP bar (shown when damaged, God, Elder, or Boss)
-          if (e.hp < e.maxHp || e.isGod || e.isElder || isBoss) {
-            const bw = isBoss || e.isElder ? 46 : e.isGod ? 34 : 26;
+          // Enemy HP bar (shown when damaged, God, Elder, Boss, or World Boss minion)
+          if (e.hp < e.maxHp || e.isGod || e.isElder || isBoss || isWbMinion) {
+            const bw =
+              e.kind === 'tutorial_boss'
+                ? 74
+                : e.kind === 'golem_minion'
+                ? 44
+                : isWbMinion
+                ? 36
+                : isBoss || e.isElder
+                ? 46
+                : e.isGod
+                ? 34
+                : 26;
             const bx = Math.round(sc.x - bw / 2 + shakeX);
             const by = Math.round(sc.y + size * 0.45 + shakeY);
             ctx.fillStyle = e.isElder || isBoss ? '#facc15' : '#090b10';
@@ -7723,6 +9407,22 @@ export class GameEngine {
             ctx.beginPath();
             ctx.arc(psc.x + shakeX, psc.y + shakeY, 14, 0, Math.PI * 2);
             ctx.fill();
+          }
+          if (this.webSlowTimer > 0) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+            ctx.lineWidth = 1.6;
+            const wx = psc.x + shakeX;
+            const wy = psc.y + shakeY;
+            ctx.beginPath();
+            ctx.moveTo(wx - 13, wy - 9);
+            ctx.lineTo(wx + 13, wy + 11);
+            ctx.moveTo(wx + 13, wy - 9);
+            ctx.lineTo(wx - 13, wy + 11);
+            ctx.moveTo(wx - 15, wy + 2);
+            ctx.lineTo(wx + 15, wy + 2);
+            ctx.stroke();
+            ctx.restore();
           }
 
           this.renderPlayerNameplate(
@@ -7881,6 +9581,7 @@ export class GameEngine {
     if (this.entityActionsEnabled) {
       for (const pt of this.particles) {
         const sc = this.worldToScreen(pt.x, pt.y);
+        if (sc.x < -16 || sc.x > w + 16 || sc.y < -16 || sc.y > h + 16) continue;
         const alpha = Math.max(0, 1 - pt.age / pt.maxAge);
         ctx.globalAlpha = alpha;
         ctx.fillStyle = pt.color;
@@ -7895,6 +9596,7 @@ export class GameEngine {
         continue;
       }
       const sc = this.worldToScreen(ft.x, ft.y);
+      if (sc.x < -80 || sc.x > w + 80 || sc.y < -40 || sc.y > h + 40) continue;
       const alpha = Math.min(1, 1 - Math.pow(ft.age / ft.maxAge, 2));
       ctx.save();
       ctx.globalAlpha = alpha;
@@ -8213,11 +9915,40 @@ export class GameEngine {
   ) {
     const screenAng = p.baseAngle;
 
-    if (!p.fromPlayer && !p.visualOnly) {
-      const r = p.radius;
+    if (p.spriteId === 'proj_shadow_ball') {
+      const pulse = 1 + Math.sin(this.animTime * 18 + p.id) * 0.14;
+      const r = p.radius * pulse;
+      // Swirling trailing aura
+      const tx = sx - Math.cos(p.baseAngle) * r * 1.1;
+      const ty = sy - Math.sin(p.baseAngle) * r * 1.1;
+      ctx.fillStyle = 'rgba(139, 92, 246, 0.35)';
+      ctx.beginPath();
+      ctx.arc(tx, ty, r * 0.95, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.38)';
+      ctx.beginPath();
+      ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      // Deep void core
+      ctx.fillStyle = '#09090b';
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#e879f9';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = '#c084fc';
+      ctx.beginPath();
+      ctx.arc(sx - r * 0.28, sy - r * 0.28, Math.max(2, r * 0.32), 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+
+    if ((!p.fromPlayer && !p.visualOnly) || (p.visualOnly && this.projectiles.length > 90)) {
+      const r = p.visualOnly ? Math.max(3, p.radius * 0.78) : p.radius;
       ctx.fillStyle = '#101018';
       ctx.beginPath();
-      ctx.arc(sx, sy, r + 1.8, 0, Math.PI * 2);
+      ctx.arc(sx, sy, r + 1.4, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.fillStyle = p.color;
@@ -8225,10 +9956,12 @@ export class GameEngine {
       ctx.arc(sx, sy, r, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = '#ffffff';
-      ctx.beginPath();
-      ctx.arc(sx - r * 0.25, sy - r * 0.25, Math.max(1.5, r * 0.4), 0, Math.PI * 2);
-      ctx.fill();
+      if (!p.visualOnly) {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(sx - r * 0.25, sy - r * 0.25, Math.max(1.5, r * 0.4), 0, Math.PI * 2);
+        ctx.fill();
+      }
       return;
     }
 
@@ -8637,14 +10370,30 @@ export class GameEngine {
       ctx.fillStyle = ep.color;
       ctx.fillRect(sx - 3, sy - 3, 6, 6);
     }
-    if (map.id === 'REALM' && map.worldBossGate) {
+    if (map.id === 'REALM') {
       const wb = this.computeWorldBossHudState();
-      const sx = Math.max(4, Math.min(width - 4, halfW + (map.worldBossGate.x / TILE_SIZE - ptx) * scale));
-      const sy = Math.max(4, Math.min(height - 4, halfH + (map.worldBossGate.y / TILE_SIZE - pty) * scale));
-      ctx.fillStyle = '#090b10';
-      ctx.fillRect(sx - 5, sy - 5, 10, 10);
-      ctx.fillStyle = wb.gateOpen ? '#22d3ee' : '#a855f7';
-      ctx.fillRect(sx - 4, sy - 4, 8, 8);
+      const gates = map.worldBossGates ?? {};
+      for (const bid of ['kraken', 'iron_golem', 'giant_spider'] as WorldBossId[]) {
+        const g = gates[bid];
+        if (!g) continue;
+        const isActive = wb.gateOpen && bid === this.activeWorldBossId;
+        const sx = Math.max(4, Math.min(width - 4, halfW + (g.x / TILE_SIZE - ptx) * scale));
+        const sy = Math.max(4, Math.min(height - 4, halfH + (g.y / TILE_SIZE - pty) * scale));
+        ctx.fillStyle = '#090b10';
+        ctx.fillRect(sx - (isActive ? 6 : 4), sy - (isActive ? 6 : 4), isActive ? 12 : 8, isActive ? 12 : 8);
+        ctx.fillStyle = isActive
+          ? bid === 'iron_golem'
+            ? '#f59e0b'
+            : bid === 'giant_spider'
+            ? '#4ade80'
+            : '#22d3ee'
+          : bid === 'iron_golem'
+          ? '#78350f'
+          : bid === 'giant_spider'
+          ? '#14532d'
+          : '#581c87';
+        ctx.fillRect(sx - (isActive ? 4 : 3), sy - (isActive ? 4 : 3), isActive ? 8 : 6, isActive ? 8 : 6);
+      }
     }
     for (const npc of map.npcs) {
       const sx = halfW + (npc.x / TILE_SIZE - ptx) * scale;
@@ -8730,14 +10479,435 @@ export class GameEngine {
   // HOURLY WORLD BOSS: "ABYSSAL KRAKEN" EVENT & FIGHT ENGINE
   // =========================================================
 
+  private getWorldBossMeta(bossId: WorldBossId): {
+    label: string;
+    bossName: string;
+    arenaName: string;
+    accentColor: string;
+    enemyKind: EnemyKind;
+    maxHp: number;
+  } {
+    if (bossId === 'iron_golem') {
+      return {
+        label: 'Iron Colosseum Gate',
+        bossName: 'Iron Titan Golem',
+        arenaName: 'Iron Colosseum',
+        accentColor: '#f59e0b',
+        enemyKind: 'world_boss_golem',
+        maxHp: 135000,
+      };
+    }
+    if (bossId === 'giant_spider') {
+      return {
+        label: 'Spider Lair Gate',
+        bossName: 'Brood Queen Arachna',
+        arenaName: 'Spider Lair',
+        accentColor: '#4ade80',
+        enemyKind: 'world_boss_spider',
+        maxHp: 125000,
+      };
+    }
+    return {
+      label: 'Abyssal Kraken Gate',
+      bossName: 'Abyssal Kraken',
+      arenaName: 'Abyssal Bridge',
+      accentColor: '#c084fc',
+      enemyKind: 'world_boss_kraken',
+      maxHp: 85000,
+    };
+  }
+
+  private computeDeterministicBossForHour(nowMs: number): WorldBossId {
+    const d = new Date(nowMs);
+    const key = `hr_${d.getUTCFullYear()}_${d.getUTCMonth()}_${d.getUTCDate()}_${d.getUTCHours()}`;
+    let h = 2166136261;
+    for (let i = 0; i < key.length; i++) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const pool: WorldBossId[] = ['kraken', 'iron_golem', 'giant_spider'];
+    return pool[Math.abs(h) % pool.length];
+  }
+
+  private pickRandomNextWorldBoss(prev: WorldBossId): WorldBossId {
+    const pool: WorldBossId[] = (['kraken', 'iron_golem', 'giant_spider'] as WorldBossId[]).filter(
+      (id) => id !== prev
+    );
+    return pool[Math.floor(Math.random() * pool.length)] ?? 'kraken';
+  }
+
+  private findActiveWorldBossEntity(): EnemyEntity | undefined {
+    return this.worldBossEnemies.find(
+      (e) =>
+        e.kind === 'world_boss_kraken' ||
+        e.kind === 'world_boss_golem' ||
+        e.kind === 'world_boss_spider'
+    );
+  }
+
+  private getLivingWorldBossMinions(): EnemyEntity[] {
+    return this.worldBossEnemies.filter(
+      (e) =>
+        e.kind === 'golem_minion' ||
+        e.kind === 'spider_minion' ||
+        (e.kind === 'mini_octopus' && this.worldBossWaveMiniIds.has(e.id))
+    );
+  }
+
+  private getWorldBossArenaPlayerCount(includeSelfInRealmOrBoss = false): number {
+    const now = Date.now();
+    const seen = new Set<string>();
+    for (let i = 0; i < this.latestPresencePlayers.length; i++) {
+      const p = this.latestPresencePlayers[i];
+      if (p.zone === 'WORLD_BOSS' && now - p.updatedAt <= 30_000) {
+        seen.add(p.uid);
+      }
+    }
+    for (const [id, rp] of this.remotePlayers) {
+      if (rp.zone === 'WORLD_BOSS') {
+        seen.add(rp.uid || id);
+      }
+    }
+    if (this.activeMap?.id === 'WORLD_BOSS' || includeSelfInRealmOrBoss) {
+      seen.add(this.accountUid || 'local');
+    }
+    return Math.max(1, Math.min(40, seen.size));
+  }
+
+  private getWorldBossHpScale(playerCount: number): number {
+    const c = Math.max(1, Math.min(40, playerCount));
+    return 0.42 + 0.30 * Math.pow(c - 1, 0.86);
+  }
+
+  private getWorldBossMinionHpScale(playerCount: number): number {
+    const c = Math.max(1, Math.min(40, playerCount));
+    return 0.50 + 0.24 * Math.pow(c - 1, 0.85);
+  }
+
+  private getWorldBossDmgScale(playerCount: number, kind?: EnemyKind): number {
+    const c = Math.max(1, Math.min(40, playerCount));
+    const factor = 0.76 + 0.44 * Math.min(1, Math.pow((c - 1) / 39, 0.7));
+    const base =
+      kind === 'world_boss_golem' ? 1.25 : kind === 'world_boss_spider' ? 1.2 : 1.0;
+    return Number((base * factor).toFixed(3));
+  }
+
+  private getWorldBossCritMultiplier(): number {
+    const n = Math.max(
+      1,
+      Math.min(
+        40,
+        this.worldBossBossSpawned
+          ? this.worldBossArenaScalePlayers
+          : this.getWorldBossArenaPlayerCount(true)
+      )
+    );
+    if (n <= 1) return 3.0;
+    if (n === 2) return 2.5;
+    if (n === 3) return 2.25;
+    return 2.0;
+  }
+
+  private getWorldBossCritLabel(): string {
+    const m = this.getWorldBossCritMultiplier();
+    return `${m}X`;
+  }
+
+  private scaleWorldBossBridgeMinions(playerCount: number) {
+    const c = Math.max(1, Math.min(40, playerCount));
+    if (c === this.worldBossBridgeScalePlayers) return;
+    this.worldBossBridgeScalePlayers = c;
+    const hpScale = this.getWorldBossMinionHpScale(c);
+    const dmgFactor = this.getWorldBossDmgScale(c);
+    for (let i = 0; i < this.worldBossEnemies.length; i++) {
+      const en = this.worldBossEnemies[i];
+      if (!this.worldBossBridgeMinionIds.has(en.id)) continue;
+      const baseHp =
+        en.kind === 'golem_minion'
+          ? 1850
+          : en.kind === 'spider_minion'
+          ? 1150
+          : 920;
+      const baseDmg = en.kind === 'golem_minion' ? 1.15 : 1.0;
+      const newMax = Math.max(100, Math.round(baseHp * hpScale));
+      const ratio = en.maxHp > 0 ? en.hp / en.maxHp : 1;
+      en.maxHp = newMax;
+      en.hp = ratio >= 0.99 ? newMax : Math.max(1, Math.min(newMax, Math.round(newMax * ratio)));
+      en.dmgScale = Number((baseDmg * dmgFactor).toFixed(3));
+    }
+  }
+
+  private getWorldBossDamageMultiplier(e: EnemyEntity): number {
+    if (e.kind === 'world_boss_golem') {
+      const aliveMinions = this.worldBossEnemies.filter((m) => m.kind === 'golem_minion').length;
+      if (aliveMinions >= 2) return 0.5;
+      if (aliveMinions === 1) return 0.75;
+    } else if (e.kind === 'world_boss_spider' && this.worldBossPhaseState === 'SHIELDED') {
+      return 0.35;
+    }
+    return 1.0;
+  }
+
+  private broadcastInstanceBossDamage(boss: EnemyEntity) {
+    if (!boss.dungeonId) return;
+    const now = Date.now();
+    if (now - this.lastInstanceDmgBroadcastMs >= 160) {
+      this.lastInstanceDmgBroadcastMs = now;
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'instance_sync',
+        mapId: boss.dungeonId,
+        action: 'enemy_damage',
+        uid: this.accountUid ?? undefined,
+        instanceId: this.sharedInstances[boss.dungeonId]?.instanceId,
+        enemyId: boss.id,
+        hp: Math.max(0, Math.round(boss.hp)),
+        maxHp: Math.round(boss.maxHp),
+      });
+    }
+    if (now - this.lastInstanceLiveSyncMs >= 1200) {
+      this.lastInstanceLiveSyncMs = now;
+      const inst = this.sharedInstances[boss.dungeonId];
+      if (inst) inst.bossHp = Math.max(0, Math.round(boss.hp));
+      this.persistence.onInstanceSync?.(boss.dungeonId, {
+        bossHp: Math.max(0, Math.round(boss.hp)),
+        bossMaxHp: Math.round(boss.maxHp),
+      });
+    }
+  }
+
+  private broadcastWorldBossLiveState(force = false) {
+    const now = Date.now();
+    if (!force && now - this.lastWorldBossLiveSyncMs < 1100) return;
+    this.lastWorldBossLiveSyncMs = now;
+    const boss = this.findActiveWorldBossEntity();
+    const meta = this.getWorldBossMeta(this.activeWorldBossId);
+    this.persistence.onWorldBossLiveSync?.({
+      activeBossId: this.activeWorldBossId,
+      lastCycleKey: this.worldBossActiveCycleKey || undefined,
+      cycleKey: this.worldBossActiveCycleKey || undefined,
+      arenaLocked: this.worldBossArenaLocked,
+      arenaCountdownEndsAtMs:
+        this.worldBossArenaStage === 'open_rush' && this.worldBossArenaLocksAtMs > now
+          ? this.worldBossArenaLocksAtMs
+          : this.worldBossArenaStage === 'waiting_to_open' && this.worldBossArenaOpensAtMs > now
+          ? this.worldBossArenaOpensAtMs
+          : 0,
+      bossSpawned: this.worldBossBossSpawned,
+      bossDefeated: this.worldBossDefeated,
+      bossHp: boss ? Math.max(0, Math.round(boss.hp)) : this.worldBossDefeated ? 0 : meta.maxHp,
+      bossMaxHp: boss ? Math.round(boss.maxHp) : meta.maxHp,
+      bossPhaseState: this.worldBossPhaseState,
+      minionAliveCount: this.getLivingWorldBossMinions().length,
+      defeatedMinionIds: Array.from(this.worldBossDefeatedMinionIds).slice(-64),
+      entranceClosed: this.worldBossEntranceClosed,
+      entranceClosesAtMs: this.worldBossEntranceClosesAtMs,
+      arenaOpensAtMs: this.worldBossArenaOpensAtMs,
+      arenaLocksAtMs: this.worldBossArenaLocksAtMs,
+      arenaStage: this.worldBossArenaStage,
+      arenaPlayerCount: this.worldBossBossSpawned
+        ? this.worldBossArenaScalePlayers
+        : this.getWorldBossArenaPlayerCount(false),
+    });
+  }
+
+  private spawnSmallWebPatch(x: number, y: number) {
+    let activeWebCount = 0;
+    for (let i = 0; i < this.hazardZones.length; i++) {
+      const hz = this.hazardZones[i];
+      if (hz.mapId === this.activeMap.id && hz.kind === 'web') activeWebCount++;
+    }
+    if (activeWebCount >= 18) return;
+    this.hazardZones.push({
+      id: this.nextEntityId++,
+      mapId: this.activeMap.id,
+      x,
+      y,
+      radius: 34,
+      age: 0,
+      maxAge: 4.5,
+      damage: 0,
+      tickTimer: 0.1,
+      kind: 'web',
+      color: '#e2e8f0',
+      sourceName: 'Brood Spiderling Web',
+    });
+  }
+
+  private setActiveWorldBossId(bossId: WorldBossId, broadcast = true) {
+    this.activeWorldBossId = bossId;
+    this.resetWorldBossInstance(broadcast, false);
+  }
+
+  private resolveWorldBossCycleForNow(
+    sched: WorldBossScheduleState,
+    nowMs = Date.now()
+  ): {
+    cycleKey: string;
+    phase: WorldBossPhase;
+    secondsRemaining: number;
+    gateOpen: boolean;
+  } {
+    const activeOverride =
+      sched.overrideMode &&
+      sched.overrideMode !== 'AUTO' &&
+      (sched.phaseEndsAtMs ?? 0) > nowMs;
+
+    if (activeOverride) {
+      const cycleKey = `ov_${sched.phaseStartedAtMs ?? 0}_${sched.overrideMode}`;
+      const secondsRemaining = Math.max(0, Math.ceil(((sched.phaseEndsAtMs ?? nowMs) - nowMs) / 1000));
+      if (sched.overrideMode === 'GATE_WAIT') {
+        return { cycleKey, phase: 'GATE_WAIT', secondsRemaining, gateOpen: false };
+      }
+      return { cycleKey, phase: 'BRIDGE_OPEN', secondsRemaining, gateOpen: true };
+    }
+
+    const d = new Date(nowMs);
+    const mins = d.getUTCMinutes();
+    const secs = d.getUTCSeconds();
+    const secOfHour = mins * 60 + secs;
+    const cycleKey = `hr_${d.getUTCFullYear()}_${d.getUTCMonth()}_${d.getUTCDate()}_${d.getUTCHours()}`;
+    if (secOfHour < 10 * 60) {
+      return { cycleKey, phase: 'BRIDGE_OPEN', secondsRemaining: 10 * 60 - secOfHour, gateOpen: true };
+    }
+    if (secOfHour >= 55 * 60) {
+      return { cycleKey, phase: 'GATE_WAIT', secondsRemaining: 60 * 60 - secOfHour, gateOpen: false };
+    }
+    return { cycleKey, phase: 'COUNTDOWN', secondsRemaining: 60 * 60 - secOfHour, gateOpen: false };
+  }
+
   public setWorldBossScheduleState(state: WorldBossScheduleState) {
+    const nowMs = Date.now();
+    const prevCycle = this.worldBossSchedule.cycleKey ?? this.worldBossSchedule.lastCycleKey;
+    const prevActiveBossId = this.activeWorldBossId;
     this.worldBossSchedule = state ?? { overrideMode: 'AUTO' };
+    const inActiveFight =
+      this.activeMap.id === 'WORLD_BOSS' &&
+      (this.worldBossArenaStage === 'locked' || this.worldBossBossSpawned);
+
+    const expected = this.resolveWorldBossCycleForNow(this.worldBossSchedule, nowMs);
+    const incomingCycleKey = state.cycleKey ?? state.lastCycleKey;
+    const stateIsCurrentCycle = Boolean(incomingCycleKey && incomingCycleKey === expected.cycleKey);
+
+    if (!stateIsCurrentCycle) {
+      // Stored Firestore world_boss state belongs to a previous UTC hour or an expired override
+      // (e.g. players were logged out across an hourly rollover). Reset cleanly for the current cycle.
+      if (!inActiveFight && this.worldBossActiveCycleKey !== expected.cycleKey) {
+        this.worldBossActiveCycleKey = expected.cycleKey;
+        this.activeWorldBossId = this.computeDeterministicBossForHour(nowMs);
+        this.resetWorldBossInstance(false, false);
+        this.broadcastWorldBossLiveState(true);
+      } else if (!inActiveFight && (this.worldBossDefeated || this.worldBossEntranceClosed || this.worldBossBossSpawned)) {
+        this.activeWorldBossId = this.computeDeterministicBossForHour(nowMs);
+        this.resetWorldBossInstance(false, false);
+        this.broadcastWorldBossLiveState(true);
+      }
+      this.emitHud();
+      return;
+    }
+
+    // Sync active boss ID from Firestore so EVERY player gets the exact same hourly world boss!
+    let bossChanged = false;
+    if (state.activeBossId && state.activeBossId !== this.activeWorldBossId && !inActiveFight) {
+      this.activeWorldBossId = state.activeBossId;
+      bossChanged = true;
+      this.worldBossArenaStage = 'minions';
+      this.worldBossArenaOpensAtMs = 0;
+      this.worldBossArenaLocksAtMs = 0;
+      this.worldBossEntranceClosed = false;
+      this.worldBossEntranceClosesAtMs = 0;
+      this.worldBossBossSpawned = false;
+      this.worldBossDefeated = false;
+      this.worldBossDefeatedMinionIds.clear();
+      this.worldBossMap = createWorldBossMap(this.activeWorldBossId);
+      this.populateWorldBossBridge();
+      this.setWorldBossArenaGateLocked(true);
+      if (this.activeMap.id === 'WORLD_BOSS') {
+        this.activeMap = this.worldBossMap;
+        this.tileCacheCanvas = null;
+      }
+    }
+
+    // Reconcile live fight state for initial loads and late-joining players in the same current boss/cycle!
+    const isInitialSync = !this.worldBossActiveCycleKey && Boolean(incomingCycleKey);
+    const sameCycle =
+      !bossChanged &&
+      prevActiveBossId === this.activeWorldBossId &&
+      (!this.worldBossActiveCycleKey || incomingCycleKey === this.worldBossActiveCycleKey);
+    const shouldReconcile =
+      !inActiveFight &&
+      (sameCycle || isInitialSync || (bossChanged && incomingCycleKey !== prevCycle));
+    if (shouldReconcile) {
+      if (incomingCycleKey && (!prevCycle || bossChanged || !this.worldBossActiveCycleKey)) {
+        this.worldBossActiveCycleKey = incomingCycleKey;
+      }
+      if (typeof state.arenaPlayerCount === 'number' && state.arenaPlayerCount >= 1) {
+        this.worldBossArenaScalePlayers = Math.max(1, Math.min(40, Math.round(state.arenaPlayerCount)));
+        this.scaleWorldBossBridgeMinions(this.worldBossArenaScalePlayers);
+      }
+      if (typeof state.entranceClosed === 'boolean' && state.entranceClosed) {
+        this.worldBossEntranceClosed = true;
+      }
+      if (
+        typeof state.entranceClosesAtMs === 'number' &&
+        state.entranceClosesAtMs > 0 &&
+        this.worldBossEntranceClosesAtMs === 0
+      ) {
+        this.worldBossEntranceClosesAtMs = state.entranceClosesAtMs;
+      }
+      if (Array.isArray(state.defeatedMinionIds) && state.defeatedMinionIds.length > 0) {
+        for (const did of state.defeatedMinionIds) {
+          this.worldBossDefeatedMinionIds.add(did);
+          this.worldBossWaveMiniIds.delete(did);
+          this.worldBossBridgeMinionIds.delete(did);
+          const idx = this.worldBossEnemies.findIndex((en) => en.id === did);
+          if (idx >= 0) this.worldBossEnemies.splice(idx, 1);
+        }
+      }
+      if (state.arenaStage) {
+        if (state.arenaStage === 'waiting_to_open' && this.worldBossArenaStage === 'minions') {
+          this.worldBossArenaStage = 'waiting_to_open';
+          this.worldBossArenaOpensAtMs = state.arenaOpensAtMs ?? Date.now() + 10_000;
+          this.setWorldBossArenaGateLocked(true);
+        } else if (
+          state.arenaStage === 'open_rush' &&
+          (this.worldBossArenaStage === 'minions' || this.worldBossArenaStage === 'waiting_to_open')
+        ) {
+          this.worldBossArenaStage = 'open_rush';
+          this.worldBossArenaLocksAtMs = state.arenaLocksAtMs ?? Date.now() + 15_000;
+          this.setWorldBossArenaGateLocked(false);
+        } else if (state.arenaStage === 'locked' && this.worldBossArenaStage !== 'locked') {
+          this.worldBossArenaStage = 'locked';
+          this.setWorldBossArenaGateLocked(true);
+        }
+      }
+      if (state.bossSpawned && !this.worldBossBossSpawned && !state.bossDefeated && !this.worldBossDefeated) {
+        this.worldBossArenaStage = 'locked';
+        this.setWorldBossArenaGateLocked(true);
+        this.spawnActiveWorldBoss(false);
+      }
+      const boss = this.findActiveWorldBossEntity();
+      if (boss) {
+        if (typeof state.bossMaxHp === 'number' && state.bossMaxHp > 0 && state.bossSpawned) {
+          boss.maxHp = Math.round(state.bossMaxHp);
+          boss.hp = Math.min(boss.hp, boss.maxHp);
+        }
+        if (typeof state.bossHp === 'number' && state.bossHp > 0 && state.bossHp < boss.hp) {
+          boss.hp = Math.max(1, state.bossHp);
+        }
+      }
+      if (state.bossDefeated && !this.worldBossDefeated && (!bossChanged || incomingCycleKey !== prevCycle)) {
+        this.markWorldBossDefeatedLocal(false);
+      }
+    }
     this.emitHud();
   }
 
-  public adminTeleportToBeachGate() {
-    if (this.phase !== 'PLAYING' || !this.realmMap.worldBossGate) return;
-    const g = this.realmMap.worldBossGate;
+  public adminTeleportToBeachGate(bossId: WorldBossId = 'kraken') {
+    if (this.phase !== 'PLAYING') return;
+    const g =
+      this.realmMap.worldBossGates?.[bossId] ?? this.realmMap.worldBossGate;
+    if (!g) return;
     this.adminTeleportToLocation({
       mapId: 'REALM',
       tileX: Math.floor(g.x / TILE_SIZE),
@@ -8745,26 +10915,67 @@ export class GameEngine {
     });
   }
 
+  public adminForceWorldBoss(bossId: WorldBossId | 'RANDOM') {
+    const next =
+      bossId === 'RANDOM' ? this.pickRandomNextWorldBoss(this.activeWorldBossId) : bossId;
+    this.activeWorldBossId = next;
+    this.resetWorldBossInstance(true, true);
+    this.persistence.onWorldEvent?.({
+      kind: 'world_event',
+      type: 'world_boss_sync',
+      action: 'rotate_boss',
+      bossId: next,
+      uid: this.accountUid ?? undefined,
+    });
+    this.broadcastWorldBossLiveState(true);
+    this.spawnFloatingText(
+      this.px,
+      this.py - 28,
+      `Active World Boss: ${this.getWorldBossMeta(next).bossName}!`,
+      this.getWorldBossMeta(next).accentColor,
+      1.15
+    );
+  }
+
   public resetWorldBossInstance(broadcast = true, forceWarpPlayer = true) {
-    this.worldBossMap = createWorldBossMap();
+    this.worldBossArenaScalePlayers = 1;
+    this.worldBossBridgeScalePlayers = 1;
+    this.worldBossMap = createWorldBossMap(this.activeWorldBossId);
+    this.worldBossDefeatedMinionIds.clear();
     this.populateWorldBossBridge();
-    this.worldBossArenaLocked = false;
     this.worldBossArenaCountdown = 0;
+    this.worldBossEntranceClosed = false;
+    this.worldBossEntranceClosesAtMs = 0;
+    this.worldBossArenaStage = 'minions';
+    this.worldBossArenaOpensAtMs = 0;
+    this.worldBossArenaLocksAtMs = 0;
+    this.setWorldBossArenaGateLocked(true);
     this.worldBossBossSpawned = false;
     this.worldBossDefeated = false;
     this.worldBossPhaseState = 'NORMAL';
+    this.worldBossEnraged = false;
     this.worldBossDazedTimer = 0;
     this.worldBossDazedTriggers.clear();
     this.worldBossSubmergeTriggers.clear();
+    this.worldBossGolemWaveTriggers.clear();
+    this.worldBossSpiderWaveTriggers.clear();
     this.worldBossWaveMiniIds.clear();
+    this.worldBossDynamicMinionSeq = 0;
     this.worldBossTentacleTimer = 0.9;
+    this.worldBossAbilityTimer = 1.6;
+    this.worldBossSpecialTimer = 3.2;
     this.worldBossWaterAngle = 0;
     this.worldBossJumpAnim = 0;
     this.worldBossJumpMode = 'none';
     this.worldBossTentacleSlams = [];
+    this.golemSlamPhase = 'idle';
+    this.golemSlamTimer = 0;
+    this.golemSlamCooldown = 11.5;
+    this.golemSlamImpactTimer = 0;
     this.worldBossReturnPortalActive = false;
     this.bossChests = this.bossChests.filter((c) => c.mapId !== 'WORLD_BOSS');
     this.telegraphs = this.telegraphs.filter((tg) => tg.mapId !== 'WORLD_BOSS');
+    this.hazardZones = this.hazardZones.filter((hz) => hz.mapId !== 'WORLD_BOSS');
     if (this.activeMap.id === 'WORLD_BOSS') {
       this.activeMap = this.worldBossMap;
       this.tileCacheCanvas = null;
@@ -8780,32 +10991,90 @@ export class GameEngine {
         kind: 'world_event',
         type: 'world_boss_sync',
         action: 'reset',
+        bossId: this.activeWorldBossId,
         uid: this.accountUid ?? undefined,
       });
+      this.broadcastWorldBossLiveState(true);
     }
     this.emitHud();
   }
 
-  public adminStartWorldBossArenaCountdown() {
-    this.resetWorldBossInstance(true);
-    this.enterMap(this.worldBossMap, 'KRAKEN ARENA', '#a855f7');
+  public adminStartWorldBossArenaCountdown(bossId?: WorldBossId) {
+    if (bossId) {
+      this.activeWorldBossId = bossId;
+    }
+    this.resetWorldBossInstance(false, true);
+    this.worldBossEnemies = [];
+    this.worldBossBridgeMinionIds.clear();
+    this.worldBossArenaStage = 'open_rush';
+    this.worldBossArenaLocksAtMs = Date.now() + 15_000;
+    this.setWorldBossArenaGateLocked(false);
+    const meta = this.getWorldBossMeta(this.activeWorldBossId);
+    this.enterMap(this.worldBossMap, meta.arenaName.toUpperCase(), meta.accentColor);
     this.px = 55.5 * TILE_SIZE;
     this.py = 39.5 * TILE_SIZE;
     this.camX = this.px;
     this.camY = this.py;
-    this.triggerWorldBossArenaLock();
+    this.spawnFloatingText(
+      this.px,
+      this.py - 28,
+      'ARENA GATE OPEN! LOCKING IN 15s!',
+      '#facc15',
+      1.25
+    );
+    this.broadcastWorldBossLiveState(true);
   }
 
   private populateWorldBossBridge() {
     this.worldBossEnemies = [];
-    for (const sp of this.worldBossMap.dungeonSpawns ?? []) {
-      this.worldBossEnemies.push(this.createMiniOctopusEntity(sp.x, sp.y, 920));
+    this.worldBossBridgeMinionIds.clear();
+    const n = this.getWorldBossArenaPlayerCount(this.activeMap?.id === 'WORLD_BOSS');
+    this.worldBossBridgeScalePlayers = n;
+    const hpScale = this.getWorldBossMinionHpScale(n);
+    const dmgFactor = this.getWorldBossDmgScale(n);
+    const baseBridgeId = 900100;
+    const spawns = this.worldBossMap.dungeonSpawns ?? [];
+    for (let i = 0; i < spawns.length; i++) {
+      const sp = spawns[i];
+      const detId = baseBridgeId + i;
+      if (this.worldBossDefeatedMinionIds.has(detId)) continue;
+      this.worldBossBridgeMinionIds.add(detId);
+      if (this.activeWorldBossId === 'iron_golem') {
+        const guard = this.createGolemMinionEntity(
+          sp.x,
+          sp.y,
+          Math.max(100, Math.round(1850 * hpScale)),
+          detId,
+          'Colosseum Guard'
+        );
+        guard.dmgScale = Number((1.15 * dmgFactor).toFixed(3));
+        this.worldBossEnemies.push(guard);
+      } else if (this.activeWorldBossId === 'giant_spider') {
+        const spiderling = this.createSpiderMinionEntity(
+          sp.x,
+          sp.y,
+          Math.max(100, Math.round(1150 * hpScale)),
+          detId,
+          'Cavern Spiderling'
+        );
+        spiderling.dmgScale = Number((1.0 * dmgFactor).toFixed(3));
+        this.worldBossEnemies.push(spiderling);
+      } else {
+        const mini = this.createMiniOctopusEntity(
+          sp.x,
+          sp.y,
+          Math.max(100, Math.round(920 * hpScale)),
+          detId
+        );
+        mini.dmgScale = Number((1.0 * dmgFactor).toFixed(3));
+        this.worldBossEnemies.push(mini);
+      }
     }
   }
 
-  private createMiniOctopusEntity(x: number, y: number, hp: number): EnemyEntity {
+  private createMiniOctopusEntity(x: number, y: number, hp: number, fixedId?: number): EnemyEntity {
     return {
-      id: this.nextEntityId++,
+      id: fixedId ?? 901000 + this.worldBossDynamicMinionSeq++,
       kind: 'mini_octopus',
       name: 'Mini Octopus',
       zone: 'GODLANDS',
@@ -8813,7 +11082,7 @@ export class GameEngine {
       y,
       vx: 0,
       vy: 0,
-      radius: 14,
+      radius: 22,
       hp,
       maxHp: hp,
       def: 12,
@@ -8824,6 +11093,78 @@ export class GameEngine {
       facing: -1,
       aiTimer: Math.random() * 4,
       fireTimer: randRange(0.7, 1.4),
+      patternStep: 0,
+      hitFlashTimer: 0,
+      homeX: x,
+      homeY: y,
+      isGod: false,
+      dmgScale: 1.0,
+    };
+  }
+
+  private createGolemMinionEntity(
+    x: number,
+    y: number,
+    hp: number,
+    fixedId?: number,
+    name = 'Forge Sentinel'
+  ): EnemyEntity {
+    return {
+      id: fixedId ?? 902000 + this.worldBossDynamicMinionSeq++,
+      kind: 'golem_minion',
+      name,
+      zone: 'GODLANDS',
+      x,
+      y,
+      vx: 0,
+      vy: 0,
+      radius: 28,
+      hp,
+      maxHp: hp,
+      def: 20,
+      xp: 220,
+      speed: 72,
+      aggroRange: 1400,
+      spriteId: 'enemy_forge_golem',
+      facing: -1,
+      aiTimer: Math.random() * 4,
+      fireTimer: randRange(0.8, 1.4),
+      patternStep: 0,
+      hitFlashTimer: 0,
+      homeX: x,
+      homeY: y,
+      isGod: true,
+      dmgScale: 1.15,
+    };
+  }
+
+  private createSpiderMinionEntity(
+    x: number,
+    y: number,
+    hp: number,
+    fixedId?: number,
+    name = 'Brood Spiderling'
+  ): EnemyEntity {
+    return {
+      id: fixedId ?? 903000 + this.worldBossDynamicMinionSeq++,
+      kind: 'spider_minion',
+      name,
+      zone: 'GODLANDS',
+      x,
+      y,
+      vx: 0,
+      vy: 0,
+      radius: 21,
+      hp,
+      maxHp: hp,
+      def: 10,
+      xp: 110,
+      speed: 104,
+      aggroRange: 1400,
+      spriteId: 'enemy_lair_spider',
+      facing: -1,
+      aiTimer: Math.random() * 4,
+      fireTimer: randRange(0.65, 1.25),
       patternStep: 0,
       hitFlashTimer: 0,
       homeX: x,
@@ -8845,29 +11186,47 @@ export class GameEngine {
     if (this.worldBossArenaLocked || this.worldBossBossSpawned || this.worldBossDefeated) return;
     this.setWorldBossArenaGateLocked(true);
     this.worldBossArenaCountdown = 30;
+    const meta = this.getWorldBossMeta(this.activeWorldBossId);
     this.spawnFloatingText(
       this.px,
       this.py - 28,
-      'ARENA GATE LOCKED! KRAKEN IN 30s!',
+      `ARENA GATE LOCKED! ${meta.bossName.toUpperCase()} IN 30s!`,
       '#facc15',
       1.3
     );
     this.persistence.onGameEvent?.({
-      text: 'The World Boss Arena gate has sealed shut! Abyssal Kraken awakens in 30 seconds!',
-      color: '#c084fc',
+      text: `The ${meta.arenaName} gate has sealed shut! ${meta.bossName} awakens in 30 seconds!`,
+      color: meta.accentColor,
       rareDrop: true,
     });
     this.persistence.onWorldEvent?.({
       kind: 'world_event',
       type: 'world_boss_sync',
       action: 'arena_lock',
+      bossId: this.activeWorldBossId,
       uid: this.accountUid ?? undefined,
       arenaCountdownSec: 30,
     });
+    this.broadcastWorldBossLiveState(true);
   }
 
-  private spawnAbyssalKraken() {
+  private spawnActiveWorldBoss(broadcast = true) {
     if (this.worldBossBossSpawned || this.worldBossDefeated) return;
+    if (this.activeWorldBossId === 'iron_golem') {
+      this.spawnIronTitanGolem(broadcast);
+    } else if (this.activeWorldBossId === 'giant_spider') {
+      this.spawnBroodQueenSpider(broadcast);
+    } else {
+      this.spawnAbyssalKraken(broadcast);
+    }
+  }
+
+  private spawnAbyssalKraken(broadcast = true) {
+    if (this.worldBossBossSpawned || this.worldBossDefeated) return;
+    const n = broadcast ? this.getWorldBossArenaPlayerCount(true) : this.worldBossArenaScalePlayers;
+    this.worldBossArenaScalePlayers = Math.max(1, Math.min(40, n));
+    const scaledHp = Math.max(25000, Math.round(85000 * this.getWorldBossHpScale(this.worldBossArenaScalePlayers)));
+    const scaledDmg = this.getWorldBossDmgScale(this.worldBossArenaScalePlayers, 'world_boss_kraken');
     this.worldBossBossSpawned = true;
     this.worldBossPhaseState = 'NORMAL';
     this.worldBossJumpAnim = 0.9;
@@ -8876,7 +11235,7 @@ export class GameEngine {
     const acx = 55.5 * TILE_SIZE;
     const acy = 29.5 * TILE_SIZE;
     const kraken: EnemyEntity = {
-      id: this.nextEntityId++,
+      id: 900000,
       kind: 'world_boss_kraken',
       name: 'Abyssal Kraken',
       zone: 'GODLANDS',
@@ -8885,8 +11244,8 @@ export class GameEngine {
       vx: 0,
       vy: 0,
       radius: 78,
-      hp: 85000,
-      maxHp: 85000,
+      hp: scaledHp,
+      maxHp: scaledHp,
       def: 24,
       xp: 6500,
       speed: 36,
@@ -8901,38 +11260,398 @@ export class GameEngine {
       homeY: acy,
       isGod: true,
       isElder: true,
-      dmgScale: 1.0,
+      dmgScale: scaledDmg,
     };
     this.worldBossEnemies.push(kraken);
+    if (broadcast) {
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'boss_spawn',
+        bossId: 'kraken',
+        uid: this.accountUid ?? undefined,
+        bossHp: kraken.hp,
+        bossMaxHp: kraken.maxHp,
+        arenaPlayerCount: this.worldBossArenaScalePlayers,
+      });
+      this.broadcastWorldBossLiveState(true);
+    }
     this.triggerShake(12, 0.55);
     retroAudio.playLevelUp();
     this.spawnFloatingText(acx, acy - 122, 'THE ABYSSAL KRAKEN AWAKENS!', '#f43f5e', 1.5);
     this.spawnSplashRing(acx, acy, 34, '#38bdf8');
   }
 
-  private enterWorldBossGate() {
+  private spawnIronTitanGolem(broadcast = true) {
+    if (this.worldBossBossSpawned || this.worldBossDefeated) return;
+    const n = broadcast ? this.getWorldBossArenaPlayerCount(true) : this.worldBossArenaScalePlayers;
+    this.worldBossArenaScalePlayers = Math.max(1, Math.min(40, n));
+    const scaledHp = Math.max(38000, Math.round(135000 * this.getWorldBossHpScale(this.worldBossArenaScalePlayers)));
+    const scaledDmg = this.getWorldBossDmgScale(this.worldBossArenaScalePlayers, 'world_boss_golem');
+    this.worldBossBossSpawned = true;
+    this.worldBossPhaseState = 'SHIELDED';
+    this.worldBossEnraged = false;
+    this.worldBossAbilityTimer = 1.6;
+    this.worldBossSpecialTimer = 3.4;
+    this.golemSlamPhase = 'idle';
+    this.golemSlamTimer = 0;
+    this.golemSlamCooldown = 11.5;
+    this.golemSlamImpactTimer = 0;
+    const acx = 55.5 * TILE_SIZE;
+    const acy = 29.5 * TILE_SIZE;
+    const golem: EnemyEntity = {
+      id: 900000,
+      kind: 'world_boss_golem',
+      name: 'Iron Titan Golem',
+      zone: 'GODLANDS',
+      x: acx,
+      y: acy,
+      vx: 0,
+      vy: 0,
+      radius: 90,
+      hp: scaledHp,
+      maxHp: scaledHp,
+      def: 36,
+      xp: 8500,
+      speed: 48,
+      aggroRange: 1800,
+      spriteId: 'enemy_forge_colossus',
+      facing: 1,
+      aiTimer: 0,
+      fireTimer: 1.5,
+      patternStep: 0,
+      hitFlashTimer: 0,
+      homeX: acx,
+      homeY: acy,
+      isGod: true,
+      isElder: true,
+      dmgScale: scaledDmg,
+    };
+    this.worldBossEnemies.push(golem);
+    this.spawnGolemMinionPair(golem, false);
+    if (broadcast) {
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'boss_spawn',
+        bossId: 'iron_golem',
+        uid: this.accountUid ?? undefined,
+        bossHp: golem.hp,
+        bossMaxHp: golem.maxHp,
+        arenaPlayerCount: this.worldBossArenaScalePlayers,
+      });
+      this.broadcastWorldBossLiveState(true);
+    }
+    this.triggerShake(14, 0.6);
+    retroAudio.playLevelUp();
+    this.spawnFloatingText(acx, acy - 122, 'IRON TITAN GOLEM & GUARDIANS ENTER!', '#f59e0b', 1.45);
+    this.spawnSplashRing(acx, acy, 32, '#f59e0b');
+  }
+
+  private spawnGolemMinionPair(golem: EnemyEntity, broadcast = true) {
+    // Keep at most 2 active colosseum guard minions helping the golem
+    const existing = this.worldBossEnemies.filter((m) => m.kind === 'golem_minion');
+    const need = Math.max(0, 2 - existing.length);
+    if (need === 0) return;
+    const n = Math.max(1, Math.min(40, this.worldBossArenaScalePlayers));
+    const minionHp = Math.max(2500, Math.round(14500 * this.getWorldBossMinionHpScale(n)));
+    const dmgFactor = this.getWorldBossDmgScale(n);
+    const names = ['Forge Sentinel', 'Bastion Guard'];
+    for (let i = 0; i < need; i++) {
+      const side = existing.length + i === 0 ? -1 : 1;
+      const mx = golem.x + side * 7.2 * TILE_SIZE;
+      const my = golem.y + 3.0 * TILE_SIZE;
+      const minion = this.createGolemMinionEntity(mx, my, minionHp, undefined, names[(existing.length + i) % 2]);
+      minion.radius = 30;
+      minion.def = 22;
+      minion.dmgScale = Number((1.25 * dmgFactor).toFixed(3));
+      this.worldBossEnemies.push(minion);
+      this.worldBossWaveMiniIds.add(minion.id);
+      this.spawnSplashRing(mx, my, 18, '#fbbf24');
+    }
+    this.worldBossPhaseState = 'SHIELDED';
+    this.spawnFloatingText(
+      golem.x,
+      golem.y - 126,
+      'GUARD LINK ACTIVE! SLAY THE 2 MINIONS!',
+      '#fbbf24',
+      1.35
+    );
+    if (broadcast) {
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'minion_wave',
+        bossId: 'iron_golem',
+        uid: this.accountUid ?? undefined,
+        arenaPlayerCount: this.worldBossArenaScalePlayers,
+      });
+      this.broadcastWorldBossLiveState(true);
+    }
+  }
+
+  private spawnBroodQueenSpider(broadcast = true) {
+    if (this.worldBossBossSpawned || this.worldBossDefeated) return;
+    const n = broadcast ? this.getWorldBossArenaPlayerCount(true) : this.worldBossArenaScalePlayers;
+    this.worldBossArenaScalePlayers = Math.max(1, Math.min(40, n));
+    const scaledHp = Math.max(35000, Math.round(125000 * this.getWorldBossHpScale(this.worldBossArenaScalePlayers)));
+    const scaledDmg = this.getWorldBossDmgScale(this.worldBossArenaScalePlayers, 'world_boss_spider');
+    this.worldBossBossSpawned = true;
+    this.worldBossPhaseState = 'NORMAL';
+    this.worldBossEnraged = false;
+    this.worldBossAbilityTimer = 1.3;
+    this.worldBossSpecialTimer = 2.9;
+    const acx = 55.5 * TILE_SIZE;
+    const acy = 29.5 * TILE_SIZE;
+    const spider: EnemyEntity = {
+      id: 900000,
+      kind: 'world_boss_spider',
+      name: 'Brood Queen Arachna',
+      zone: 'GODLANDS',
+      x: acx,
+      y: acy,
+      vx: 0,
+      vy: 0,
+      radius: 88,
+      hp: scaledHp,
+      maxHp: scaledHp,
+      def: 26,
+      xp: 8200,
+      speed: 62,
+      aggroRange: 1800,
+      spriteId: 'enemy_lair_broodmother',
+      facing: 1,
+      aiTimer: 0,
+      fireTimer: 1.15,
+      patternStep: 0,
+      hitFlashTimer: 0,
+      homeX: acx,
+      homeY: acy,
+      isGod: true,
+      isElder: true,
+      dmgScale: scaledDmg,
+    };
+    this.worldBossEnemies.push(spider);
+    if (broadcast) {
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'boss_spawn',
+        bossId: 'giant_spider',
+        uid: this.accountUid ?? undefined,
+        bossHp: spider.hp,
+        bossMaxHp: spider.maxHp,
+        arenaPlayerCount: this.worldBossArenaScalePlayers,
+      });
+      this.broadcastWorldBossLiveState(true);
+    }
+    this.triggerShake(11, 0.45);
+    retroAudio.playLevelUp();
+    this.spawnFloatingText(acx, acy - 122, 'BROOD QUEEN ARACHNA DESCENDS!', '#4ade80', 1.45);
+    this.spawnSplashRing(acx, acy, 28, '#e2e8f0');
+  }
+
+  private triggerSpiderCocoonWave(spider: EnemyEntity, broadcast = true) {
+    if (this.worldBossEnemies.some((m) => m.kind === 'spider_minion' && this.worldBossWaveMiniIds.has(m.id))) {
+      return;
+    }
+    this.worldBossPhaseState = 'SHIELDED';
+    this.worldBossWaveMiniIds.clear();
+    const n = Math.max(1, Math.min(40, this.worldBossArenaScalePlayers));
+    const spiderHp = Math.max(450, Math.round(2200 * this.getWorldBossMinionHpScale(n)));
+    const dmgFactor = this.getWorldBossDmgScale(n);
+    const acx = 55.5 * TILE_SIZE;
+    const acy = 29.5 * TILE_SIZE;
+    const count = 5;
+    for (let i = 0; i < count; i++) {
+      const ang = (i * Math.PI * 2) / count;
+      const sx = acx + Math.cos(ang) * 8.6 * TILE_SIZE;
+      const sy = acy + Math.sin(ang) * 8.6 * TILE_SIZE;
+      const mini = this.createSpiderMinionEntity(sx, sy, spiderHp, undefined, 'Brood Spiderling');
+      mini.dmgScale = Number((1.0 * dmgFactor).toFixed(3));
+      this.worldBossEnemies.push(mini);
+      this.worldBossWaveMiniIds.add(mini.id);
+      this.spawnSplashRing(sx, sy, 12, '#e2e8f0');
+    }
+    this.spawnFloatingText(
+      spider.x,
+      spider.y - 126,
+      'SILK COCOON! SLAY SPIDERLINGS!',
+      '#e2e8f0',
+      1.35
+    );
+    if (broadcast) {
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'minion_wave',
+        bossId: 'giant_spider',
+        uid: this.accountUid ?? undefined,
+        arenaPlayerCount: this.worldBossArenaScalePlayers,
+      });
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'phase_change',
+        bossId: 'giant_spider',
+        bossPhase: 'FIGHT_SHIELDED',
+        uid: this.accountUid ?? undefined,
+      });
+      this.broadcastWorldBossLiveState(true);
+    }
+    this.emitHud();
+  }
+
+  private markWorldBossDefeatedLocal(broadcast = true) {
+    const meta = this.getWorldBossMeta(this.activeWorldBossId);
+    this.worldBossDefeated = true;
+    this.worldBossPhaseState = 'NORMAL';
+    this.worldBossEnraged = false;
+    this.worldBossDazedTimer = 0;
+    this.worldBossReturnPortalActive = true;
+    this.setWorldBossArenaGateLocked(false);
+    // Clean up any remaining minions so the victory chest feels crisp
+    for (let i = this.worldBossEnemies.length - 1; i >= 0; i--) {
+      const en = this.worldBossEnemies[i];
+      if (
+        en.kind === 'world_boss_kraken' ||
+        en.kind === 'world_boss_golem' ||
+        en.kind === 'world_boss_spider' ||
+        en.kind === 'golem_minion' ||
+        en.kind === 'spider_minion'
+      ) {
+        this.worldBossEnemies.splice(i, 1);
+      }
+    }
+    this.telegraphs = this.telegraphs.filter((tg) => tg.mapId !== 'WORLD_BOSS');
+    this.hazardZones = this.hazardZones.filter((hz) => hz.mapId !== 'WORLD_BOSS');
+    this.worldBossTentacleSlams = [];
+    this.golemSlamPhase = 'idle';
+    this.golemSlamTimer = 0;
+    this.golemSlamImpactTimer = 0;
+    if (!this.bossChests.some((c) => c.mapId === 'WORLD_BOSS' && c.kind === 'boss')) {
+      this.bossChests.push({
+        id: 909999,
+        mapId: 'WORLD_BOSS',
+        zone: 'GODLANDS',
+        x: 55.5 * TILE_SIZE,
+        y: 29.5 * TILE_SIZE,
+        kind: 'boss',
+        minGold: 950,
+        maxGold: 1700,
+        opened: false,
+        locked: false,
+        respawnAtMs: 0,
+        label: `${meta.bossName} World Boss Chest`,
+      });
+    }
+    if (broadcast) {
+      const arenaCount = this.getWorldBossArenaPlayerCount(true);
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'boss_defeated',
+        bossId: this.activeWorldBossId,
+        uid: this.accountUid ?? undefined,
+        arenaPlayerCount: arenaCount,
+      });
+      this.broadcastWorldBossLiveState(true);
+      this.persistence.onGameEvent?.({
+        text: `WORLD BOSS VICTORY: ${meta.bossName} defeated by ${arenaCount} ${arenaCount === 1 ? 'player' : 'players'}!`,
+        color: '#facc15',
+        rareDrop: true,
+      });
+      this.persistence.onWorldBossDefeatedWorldChat?.(meta.bossName, arenaCount);
+    }
+    retroAudio.playLevelUp();
+    this.triggerShake(10, 0.45);
+    this.spawnFloatingText(
+      55.5 * TILE_SIZE,
+      29.5 * TILE_SIZE - 44,
+      `${meta.bossName.toUpperCase()} SLAIN! LOOT UNLOCKED!`,
+      '#facc15',
+      1.45
+    );
+    this.emitHud();
+  }
+
+  private enterWorldBossGate(gateBossId?: WorldBossId) {
+    const targetId = gateBossId ?? this.activeWorldBossId;
     const wb = this.computeWorldBossHudState();
     if (!wb.gateOpen) {
       this.spawnFloatingText(
         this.px,
         this.py - 24,
-        wb.timerLabel,
-        '#c084fc',
+        this.worldBossEntranceClosed ? 'Entrance sealed! Fight in progress!' : wb.timerLabel,
+        this.worldBossEntranceClosed ? '#ef4444' : '#c084fc',
         1.1
       );
       return;
     }
-    this.realmReturnX = this.realmMap.worldBossGate
-      ? this.realmMap.worldBossGate.x
-      : this.realmMap.spawnX;
-    this.realmReturnY = this.realmMap.worldBossGate
-      ? this.realmMap.worldBossGate.y + 68
-      : this.realmMap.spawnY;
-    this.enterMap(this.worldBossMap, 'ABYSSAL BRIDGE — PUSH NORTH!', '#c084fc');
+    if (this.worldBossEntranceClosed) {
+      this.spawnFloatingText(
+        this.px,
+        this.py - 24,
+        'Entrance sealed! 30s entry window has closed!',
+        '#ef4444',
+        1.15
+      );
+      return;
+    }
+    if (targetId !== this.activeWorldBossId) {
+      const activeMeta = this.getWorldBossMeta(this.activeWorldBossId);
+      this.spawnFloatingText(
+        this.px,
+        this.py - 26,
+        `Sealed! Enter ${activeMeta.label} this hour!`,
+        activeMeta.accentColor,
+        1.1
+      );
+      return;
+    }
+    if (!this.isAdmin && this.getWorldBossArenaPlayerCount(false) >= 40) {
+      this.spawnFloatingText(
+        this.px,
+        this.py - 26,
+        'World Boss Arena is full (40/40)!',
+        '#ef4444',
+        1.2
+      );
+      return;
+    }
+    const g =
+      this.realmMap.worldBossGates?.[targetId] ?? this.realmMap.worldBossGate;
+    this.realmReturnX = g ? g.x : this.realmMap.spawnX;
+    this.realmReturnY = g ? g.y + 68 : this.realmMap.spawnY;
+    const meta = this.getWorldBossMeta(this.activeWorldBossId);
+    if (this.worldBossMap.worldBossId !== this.activeWorldBossId) {
+      this.worldBossMap = createWorldBossMap(this.activeWorldBossId);
+      this.populateWorldBossBridge();
+      this.setWorldBossArenaGateLocked(this.worldBossArenaStage !== 'open_rush');
+    }
+    // Start the 30-second entrance portal seal timer when the first player enters!
+    if (this.worldBossEntranceClosesAtMs === 0 && !this.worldBossDefeated) {
+      this.worldBossEntranceClosesAtMs = Date.now() + 30_000;
+      this.persistence.onGameEvent?.({
+        text: `${meta.label} closes in 30 seconds! Hurry inside!`,
+        color: '#facc15',
+        rareDrop: true,
+      });
+      this.broadcastWorldBossLiveState(true);
+    }
+    this.enterMap(
+      this.worldBossMap,
+      `${meta.arenaName.toUpperCase()} — SLAY GUARDS!`,
+      meta.accentColor
+    );
+    if (!this.worldBossBossSpawned && !this.worldBossDefeated) {
+      this.scaleWorldBossBridgeMinions(this.getWorldBossArenaPlayerCount(true));
+    }
   }
 
   private exitWorldBossToRealm() {
     this.activeMap = this.realmMap;
+    this.persistence.onInstanceEnter?.(null);
     this.px = this.realmReturnX ?? this.realmMap.spawnX;
     this.py = this.realmReturnY ?? this.realmMap.spawnY;
     this.realmReturnX = null;
@@ -8956,85 +11675,84 @@ export class GameEngine {
 
   private computeWorldBossHudState(nowMs = Date.now()): WorldBossHudState {
     const sched = this.worldBossSchedule;
-    let phase: WorldBossPhase = 'COUNTDOWN';
-    let secondsRemaining = 0;
-    let gateOpen = false;
-    let cycleKey = '';
+    const resolved = this.resolveWorldBossCycleForNow(sched, nowMs);
+    const phase: WorldBossPhase = resolved.phase;
+    let secondsRemaining = resolved.secondsRemaining;
+    let gateOpen = resolved.gateOpen;
+    const cycleKey = resolved.cycleKey;
 
-    const activeOverride =
-      sched.overrideMode &&
-      sched.overrideMode !== 'AUTO' &&
-      (sched.phaseEndsAtMs ?? 0) > nowMs;
-
-    if (activeOverride) {
-      cycleKey = `ov_${sched.phaseStartedAtMs ?? 0}_${sched.overrideMode}`;
-      secondsRemaining = Math.max(0, Math.ceil(((sched.phaseEndsAtMs ?? nowMs) - nowMs) / 1000));
-      if (sched.overrideMode === 'GATE_WAIT') {
-        phase = 'GATE_WAIT';
-        gateOpen = false;
-      } else {
-        phase = 'BRIDGE_OPEN';
-        gateOpen = true;
-      }
-    } else {
-      const d = new Date(nowMs);
-      const mins = d.getUTCMinutes();
-      const secs = d.getUTCSeconds();
-      const secOfHour = mins * 60 + secs;
-      cycleKey = `hr_${d.getUTCFullYear()}_${d.getUTCMonth()}_${d.getUTCDate()}_${d.getUTCHours()}`;
-      if (secOfHour < 10 * 60) {
-        // First 10 minutes of every hour: Beach Gate is OPEN!
-        phase = 'BRIDGE_OPEN';
-        gateOpen = true;
-        secondsRemaining = 10 * 60 - secOfHour;
-      } else if (secOfHour >= 55 * 60) {
-        // Final 5 minutes before the top of the hour: Players gather at the Beach Gate!
-        phase = 'GATE_WAIT';
-        gateOpen = false;
-        secondsRemaining = 60 * 60 - secOfHour;
-      } else {
-        phase = 'COUNTDOWN';
-        gateOpen = false;
-        secondsRemaining = 60 * 60 - secOfHour;
-      }
-    }
-
-    // Automatically refresh World Boss bridge/arena for each new hourly opening or override,
-    // NEVER kicking or resetting a player who is already locked inside or fighting the boss!
+    // Automatically rotate randomly each hour so nobody knows which world boss is next!
     if (cycleKey && cycleKey !== this.worldBossActiveCycleKey) {
       const hadPrev = Boolean(this.worldBossActiveCycleKey);
       this.worldBossActiveCycleKey = cycleKey;
       const inActiveWorldBoss =
         this.activeMap.id === 'WORLD_BOSS' &&
         (this.worldBossArenaLocked || this.worldBossBossSpawned || this.worldBossDefeated);
-      if (hadPrev && !inActiveWorldBoss && (phase === 'BRIDGE_OPEN' || phase === 'GATE_WAIT')) {
-        this.resetWorldBossInstance(false, false);
+
+      if (!inActiveWorldBoss) {
+        if (sched.activeBossId && (sched.cycleKey === cycleKey || sched.lastCycleKey === cycleKey)) {
+          this.activeWorldBossId = sched.activeBossId;
+        } else if (hadPrev) {
+          // Pick a random boss different from the previous hour and persist it for ALL players
+          const nextBoss = this.pickRandomNextWorldBoss(this.activeWorldBossId);
+          this.activeWorldBossId = nextBoss;
+          this.resetWorldBossInstance(false, false);
+          this.broadcastWorldBossLiveState(true);
+        } else {
+          this.activeWorldBossId = this.computeDeterministicBossForHour(nowMs);
+        }
       }
     }
 
     const mm = Math.floor(secondsRemaining / 60);
     const ss = secondsRemaining % 60;
     const fmt = `${mm}m ${String(ss).padStart(2, '0')}s`;
-    let timerLabel = `World boss gate opens in: ${fmt}`;
-    if (phase === 'GATE_WAIT') {
-      timerLabel = `World boss gate opens in: ${fmt}`;
+    const meta = this.getWorldBossMeta(this.activeWorldBossId);
+    // Keep next boss a mystery while the gate is closed! Reveal once open!
+    let timerLabel = `Mystery World Boss in: ${fmt}`;
+    if (this.worldBossEntranceClosed && phase === 'BRIDGE_OPEN') {
+      timerLabel = `${meta.arenaName} LOCKED (In Progress)`;
+      gateOpen = false;
+    } else if (this.worldBossEntranceClosesAtMs > nowMs && phase === 'BRIDGE_OPEN') {
+      const entLeft = Math.max(0, Math.ceil((this.worldBossEntranceClosesAtMs - nowMs) / 1000));
+      timerLabel = `${meta.arenaName} CLOSES IN ${entLeft}s!`;
+      secondsRemaining = entLeft;
+      gateOpen = true;
+    } else if (phase === 'GATE_WAIT') {
+      timerLabel = `World Boss Gate opens in: ${fmt}`;
     } else if (phase === 'BRIDGE_OPEN') {
-      timerLabel = `World boss gate OPEN: ${fmt}`;
+      timerLabel = `${meta.arenaName} OPEN: ${fmt}`;
     }
 
-    const kraken = this.worldBossEnemies.find((e) => e.kind === 'world_boss_kraken');
+    const boss = this.findActiveWorldBossEntity();
     let effectivePhase: WorldBossPhase = phase;
+    let minionStatusLabel: string | undefined;
+    const golemMinionsAlive = this.worldBossEnemies.filter((e) => e.kind === 'golem_minion').length;
+    const spiderMinionsAlive = this.worldBossEnemies.filter(
+      (e) => e.kind === 'spider_minion' && this.worldBossWaveMiniIds.has(e.id)
+    ).length;
+
     if (this.activeMap.id === 'WORLD_BOSS') {
       if (this.worldBossDefeated) {
         effectivePhase = 'DEFEATED';
-        timerLabel = 'World Boss Defeated!';
-      } else if (kraken) {
-        effectivePhase =
-          this.worldBossPhaseState === 'DAZED'
-            ? 'FIGHT_DAZED'
-            : this.worldBossPhaseState === 'SUBMERGED'
-            ? 'FIGHT_SUBMERGED'
-            : 'FIGHT_NORMAL';
+        timerLabel = `${meta.bossName} Defeated!`;
+      } else if (boss) {
+        if (this.worldBossPhaseState === 'DAZED') {
+          effectivePhase = 'FIGHT_DAZED';
+        } else if (this.worldBossPhaseState === 'SUBMERGED') {
+          effectivePhase = 'FIGHT_SUBMERGED';
+        } else if (this.worldBossPhaseState === 'SHIELDED') {
+          effectivePhase = 'FIGHT_SHIELDED';
+        } else if (this.worldBossEnraged) {
+          effectivePhase = 'FIGHT_ENRAGED';
+        } else {
+          effectivePhase = 'FIGHT_NORMAL';
+        }
+        if (boss.kind === 'world_boss_golem' && golemMinionsAlive > 0) {
+          minionStatusLabel = `SHIELDED · ${golemMinionsAlive} GUARD${golemMinionsAlive === 1 ? '' : 'S'} ALIVE`;
+        } else if (boss.kind === 'world_boss_spider' && spiderMinionsAlive > 0) {
+          minionStatusLabel = `COCOON · ${spiderMinionsAlive} SPIDERLING${spiderMinionsAlive === 1 ? '' : 'S'}`;
+        }
       } else if (this.worldBossArenaLocked && this.worldBossArenaCountdown > 0) {
         effectivePhase = 'ARENA_COUNTDOWN';
       }
@@ -9042,69 +11760,124 @@ export class GameEngine {
 
     return {
       phase: effectivePhase,
+      activeBossId: this.activeWorldBossId,
       timerLabel,
       secondsRemaining,
       gateOpen,
       arenaGateClosed: this.worldBossArenaLocked,
-      showBossBar: this.activeMap.id === 'WORLD_BOSS' && Boolean(kraken),
-      bossName: kraken?.name ?? 'Abyssal Kraken',
-      bossHp: Math.max(0, Math.round(kraken?.hp ?? 0)),
-      bossMaxHp: Math.round(kraken?.maxHp ?? 85000),
+      showBossBar: this.activeMap.id === 'WORLD_BOSS' && Boolean(boss),
+      bossName: boss?.name ?? meta.bossName,
+      bossHp: Math.max(0, Math.round(boss?.hp ?? 0)),
+      bossMaxHp: Math.round(boss?.maxHp ?? meta.maxHp),
       arenaCountdownSec: Math.max(0, Math.ceil(this.worldBossArenaCountdown)),
       dazedRemainingSec: Math.max(0, Math.ceil(this.worldBossDazedTimer)),
       miniOctopusesLeft: this.worldBossWaveMiniIds.size,
+      minionStatusLabel,
     };
   }
 
-  private onKrakenDamaged(kraken: EnemyEntity, actualDmg: number) {
+  private onWorldBossMinionDamaged(m: EnemyEntity) {
+    const now = Date.now();
+    if (now - this.lastWorldBossDmgBroadcastMs < 110) return;
+    this.lastWorldBossDmgBroadcastMs = now;
     this.persistence.onWorldEvent?.({
       kind: 'world_event',
       type: 'world_boss_sync',
-      action: 'boss_damage',
+      action: 'minion_damage',
+      bossId: this.activeWorldBossId,
+      enemyId: m.id,
+      enemyHp: Math.max(0, Math.round(m.hp)),
       uid: this.accountUid ?? undefined,
-      damage: actualDmg,
-      bossHp: Math.max(0, kraken.hp),
     });
+  }
 
-    if (kraken.hp <= 0 || this.worldBossPhaseState !== 'NORMAL') return;
-    const ratio = kraken.hp / kraken.maxHp;
-
-    // Dazed Critical-Damage Phases at 72% & 34% HP
-    for (const threshold of [0.72, 0.34]) {
-      if (ratio <= threshold && !this.worldBossDazedTriggers.has(threshold)) {
-        this.worldBossDazedTriggers.add(threshold);
-        this.worldBossPhaseState = 'DAZED';
-        this.worldBossDazedTimer = 7.5;
-        this.spawnFloatingText(
-          kraken.x,
-          kraken.y - 128,
-          'KRAKEN DAZED! 2X CRIT DAMAGE!',
-          '#facc15',
-          1.45
-        );
-        this.triggerShake(7, 0.25);
-        this.persistence.onWorldEvent?.({
-          kind: 'world_event',
-          type: 'world_boss_sync',
-          action: 'phase_change',
-          uid: this.accountUid ?? undefined,
-          bossPhase: 'FIGHT_DAZED',
-        });
-        return;
-      }
+  private onWorldBossDamaged(boss: EnemyEntity, actualDmg: number) {
+    const now = Date.now();
+    if (now - this.lastWorldBossDmgBroadcastMs >= 95 || boss.hp <= 0) {
+      this.lastWorldBossDmgBroadcastMs = now;
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'boss_damage',
+        bossId: this.activeWorldBossId,
+        uid: this.accountUid ?? undefined,
+        damage: actualDmg,
+        bossHp: Math.max(0, boss.hp),
+      });
     }
+    this.broadcastWorldBossLiveState(false);
 
-    // Water Submerge + Mini Octopus Wave Phases at 55% & 18% HP
-    for (const threshold of [0.55, 0.18]) {
-      if (ratio <= threshold && !this.worldBossSubmergeTriggers.has(threshold)) {
-        this.worldBossSubmergeTriggers.add(threshold);
-        this.triggerKrakenSubmergePhase(kraken);
-        return;
+    if (boss.hp <= 0) return;
+    const ratio = boss.hp / boss.maxHp;
+
+    if (boss.kind === 'world_boss_kraken') {
+      if (this.worldBossPhaseState !== 'NORMAL') return;
+      for (const threshold of [0.72, 0.34]) {
+        if (ratio <= threshold && !this.worldBossDazedTriggers.has(threshold)) {
+          this.worldBossDazedTriggers.add(threshold);
+          this.worldBossPhaseState = 'DAZED';
+          this.worldBossDazedTimer = 7.5;
+          this.spawnFloatingText(
+            boss.x,
+            boss.y - 128,
+            `KRAKEN DAZED! ${this.getWorldBossCritLabel()} CRIT DAMAGE!`,
+            '#facc15',
+            1.45
+          );
+          this.triggerShake(7, 0.25);
+          this.persistence.onWorldEvent?.({
+            kind: 'world_event',
+            type: 'world_boss_sync',
+            action: 'phase_change',
+            bossId: 'kraken',
+            uid: this.accountUid ?? undefined,
+            bossPhase: 'FIGHT_DAZED',
+          });
+          return;
+        }
+      }
+      for (const threshold of [0.55, 0.18]) {
+        if (ratio <= threshold && !this.worldBossSubmergeTriggers.has(threshold)) {
+          this.worldBossSubmergeTriggers.add(threshold);
+          this.triggerKrakenSubmergePhase(boss, true);
+          return;
+        }
+      }
+    } else if (boss.kind === 'world_boss_golem') {
+      for (const threshold of [0.58, 0.24]) {
+        if (ratio <= threshold && !this.worldBossGolemWaveTriggers.has(threshold)) {
+          this.worldBossGolemWaveTriggers.add(threshold);
+          this.worldBossEnraged = true;
+          this.spawnGolemMinionPair(boss, true);
+          this.triggerShake(10, 0.35);
+          this.persistence.onWorldEvent?.({
+            kind: 'world_event',
+            type: 'world_boss_sync',
+            action: 'phase_change',
+            bossId: 'iron_golem',
+            bossPhase: 'FIGHT_ENRAGED',
+            uid: this.accountUid ?? undefined,
+          });
+          return;
+        }
+      }
+    } else if (boss.kind === 'world_boss_spider') {
+      if (this.worldBossPhaseState !== 'NORMAL') return;
+      for (const threshold of [0.64, 0.28]) {
+        if (ratio <= threshold && !this.worldBossSpiderWaveTriggers.has(threshold)) {
+          this.worldBossSpiderWaveTriggers.add(threshold);
+          this.worldBossEnraged = ratio <= 0.35;
+          this.triggerSpiderCocoonWave(boss, true);
+          return;
+        }
       }
     }
   }
 
-  private triggerKrakenSubmergePhase(kraken: EnemyEntity) {
+  private triggerKrakenSubmergePhase(kraken: EnemyEntity, broadcast = true) {
+    if (this.worldBossEnemies.some((m) => m.kind === 'mini_octopus' && this.worldBossWaveMiniIds.has(m.id))) {
+      return;
+    }
     this.worldBossPhaseState = 'SUBMERGED';
     this.worldBossJumpAnim = 0.7;
     this.worldBossJumpMode = 'submerge';
@@ -9119,6 +11892,9 @@ export class GameEngine {
     );
     this.triggerShake(8, 0.3);
 
+    const n = Math.max(1, Math.min(40, this.worldBossArenaScalePlayers));
+    const miniHp = Math.max(350, Math.round(1450 * this.getWorldBossMinionHpScale(n)));
+    const dmgFactor = this.getWorldBossDmgScale(n);
     const acx = 55.5 * TILE_SIZE;
     const acy = 29.5 * TILE_SIZE;
     const waveCount = 6;
@@ -9126,39 +11902,100 @@ export class GameEngine {
       const ang = (i * Math.PI * 2) / waveCount;
       const sx = acx + Math.cos(ang) * 9.5 * TILE_SIZE;
       const sy = acy + Math.sin(ang) * 9.5 * TILE_SIZE;
-      const mini = this.createMiniOctopusEntity(sx, sy, 1450);
+      const mini = this.createMiniOctopusEntity(sx, sy, miniHp);
       mini.aggroRange = 1600;
+      mini.dmgScale = Number((1.0 * dmgFactor).toFixed(3));
       this.worldBossEnemies.push(mini);
       this.worldBossWaveMiniIds.add(mini.id);
       this.spawnSplashRing(sx, sy, 12, '#c084fc');
     }
+    if (broadcast) {
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'phase_change',
+        bossId: 'kraken',
+        bossPhase: 'SUBMERGED',
+        arenaPlayerCount: this.worldBossArenaScalePlayers,
+        uid: this.accountUid ?? undefined,
+      });
+      this.broadcastWorldBossLiveState(true);
+    }
     this.emitHud();
   }
 
-  private checkKrakenSubmergeWaveClear() {
-    if (this.worldBossPhaseState !== 'SUBMERGED') return;
-    if (this.worldBossWaveMiniIds.size > 0) return;
+  private checkWorldBossPhaseWaveClear() {
+    const boss = this.findActiveWorldBossEntity();
+    if (!boss) return;
 
-    this.worldBossPhaseState = 'NORMAL';
-    this.worldBossJumpAnim = 0.85;
-    this.worldBossJumpMode = 'emerge';
-    this.worldBossTentacleTimer = 0.8;
-    const kraken = this.worldBossEnemies.find((e) => e.kind === 'world_boss_kraken');
-    if (kraken) {
-      kraken.x = 55.5 * TILE_SIZE;
-      kraken.y = 29.5 * TILE_SIZE;
-      this.spawnSplashRing(kraken.x, kraken.y, 36, '#38bdf8');
+    if (boss.kind === 'world_boss_kraken' && this.worldBossPhaseState === 'SUBMERGED') {
+      if (this.worldBossWaveMiniIds.size > 0) return;
+      this.worldBossPhaseState = 'NORMAL';
+      this.worldBossJumpAnim = 0.85;
+      this.worldBossJumpMode = 'emerge';
+      this.worldBossTentacleTimer = 0.8;
+      boss.x = 55.5 * TILE_SIZE;
+      boss.y = 29.5 * TILE_SIZE;
+      this.spawnSplashRing(boss.x, boss.y, 36, '#38bdf8');
+      this.spawnFloatingText(boss.x, boss.y - 128, 'KRAKEN RESURFACES!', '#f472b6', 1.4);
+      this.triggerShake(10, 0.42);
+      retroAudio.playLevelUp();
+      this.emitHud();
+    } else if (boss.kind === 'world_boss_golem' && this.worldBossPhaseState === 'SHIELDED') {
+      const alive = this.worldBossEnemies.filter((m) => m.kind === 'golem_minion').length;
+      if (alive > 0) return;
+      this.worldBossPhaseState = 'DAZED';
+      this.worldBossDazedTimer = 7.5;
+      if (this.golemSlamPhase !== 'idle') {
+        this.golemSlamPhase = 'idle';
+        this.golemSlamTimer = 0;
+        this.golemSlamCooldown = Math.max(this.golemSlamCooldown, 9.5);
+        this.telegraphs = this.telegraphs.filter(
+          (tg) => !(tg.mapId === 'WORLD_BOSS' && tg.kind === 'colosseum_slam')
+        );
+      }
       this.spawnFloatingText(
-        kraken.x,
-        kraken.y - 128,
-        'KRAKEN RESURFACES!',
-        '#f472b6',
-        1.4
+        boss.x,
+        boss.y - 128,
+        `ARMOR SHATTERED! ${this.getWorldBossCritLabel()} CRIT DAMAGE!`,
+        '#facc15',
+        1.45
       );
+      this.triggerShake(10, 0.35);
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'phase_change',
+        bossId: 'iron_golem',
+        bossPhase: 'FIGHT_DAZED',
+        uid: this.accountUid ?? undefined,
+      });
+      this.emitHud();
+    } else if (boss.kind === 'world_boss_spider' && this.worldBossPhaseState === 'SHIELDED') {
+      const alive = this.worldBossEnemies.filter(
+        (m) => m.kind === 'spider_minion' && this.worldBossWaveMiniIds.has(m.id)
+      ).length;
+      if (alive > 0) return;
+      this.worldBossPhaseState = 'DAZED';
+      this.worldBossDazedTimer = 7.5;
+      this.spawnFloatingText(
+        boss.x,
+        boss.y - 128,
+        `COCOON BROKEN! ${this.getWorldBossCritLabel()} CRIT DAMAGE!`,
+        '#facc15',
+        1.45
+      );
+      this.triggerShake(8, 0.3);
+      this.persistence.onWorldEvent?.({
+        kind: 'world_event',
+        type: 'world_boss_sync',
+        action: 'phase_change',
+        bossId: 'giant_spider',
+        bossPhase: 'FIGHT_DAZED',
+        uid: this.accountUid ?? undefined,
+      });
+      this.emitHud();
     }
-    this.triggerShake(10, 0.42);
-    retroAudio.playLevelUp();
-    this.emitHud();
   }
 
   private spawnSplashRing(x: number, y: number, count: number, color: string) {
@@ -9180,7 +12017,6 @@ export class GameEngine {
   }
 
   private updateWorldBossEvent(dt: number) {
-    // Decay visual slamming tentacles
     for (let i = this.worldBossTentacleSlams.length - 1; i >= 0; i--) {
       this.worldBossTentacleSlams[i].age += dt;
       if (this.worldBossTentacleSlams[i].age >= this.worldBossTentacleSlams[i].maxAge) {
@@ -9191,33 +12027,111 @@ export class GameEngine {
       this.worldBossJumpAnim = Math.max(0, this.worldBossJumpAnim - dt);
       if (this.worldBossJumpAnim <= 0) this.worldBossJumpMode = 'none';
     }
+    if (this.golemSlamImpactTimer > 0) {
+      this.golemSlamImpactTimer = Math.max(0, this.golemSlamImpactTimer - dt);
+    }
+
+    // Tick 30s entrance portal lock timer globally (even for players still in Realm!)
+    const nowMs = Date.now();
+    if (
+      !this.worldBossEntranceClosed &&
+      this.worldBossEntranceClosesAtMs > 0 &&
+      nowMs >= this.worldBossEntranceClosesAtMs
+    ) {
+      this.worldBossEntranceClosed = true;
+      const meta = this.getWorldBossMeta(this.activeWorldBossId);
+      this.persistence.onGameEvent?.({
+        text: `${meta.label} has sealed shut! Nobody else can enter!`,
+        color: '#ef4444',
+        rareDrop: true,
+      });
+      this.broadcastWorldBossLiveState(true);
+    }
 
     if (this.activeMap.id !== 'WORLD_BOSS') return;
 
-    // Lock arena gate when a player crosses north past the gatehouse threshold
-    const pty = Math.floor(this.py / TILE_SIZE);
-    if (!this.worldBossArenaLocked && !this.worldBossBossSpawned && !this.worldBossDefeated && pty <= 45) {
-      this.triggerWorldBossArenaLock();
-    }
-
-    // 30-second countdown inside locked arena before Kraken spawns
-    if (this.worldBossArenaLocked && !this.worldBossBossSpawned && !this.worldBossDefeated) {
-      this.worldBossArenaCountdown -= dt;
-      if (this.worldBossArenaCountdown <= 0) {
-        this.worldBossArenaCountdown = 0;
-        this.spawnAbyssalKraken();
+    // 3-Stage Arena Gate flow: minions -> 10s wait -> gate opens (15s rush) -> lock & spawn boss!
+    if (!this.worldBossBossSpawned && !this.worldBossDefeated) {
+      if (this.worldBossArenaStage === 'minions') {
+        this.scaleWorldBossBridgeMinions(this.getWorldBossArenaPlayerCount(true));
+        // Count surviving first-wave bridge minions
+        let aliveBridge = 0;
+        for (const id of Array.from(this.worldBossBridgeMinionIds)) {
+          if (this.worldBossEnemies.some((en) => en.id === id)) aliveBridge++;
+          else this.worldBossBridgeMinionIds.delete(id);
+        }
+        if (aliveBridge === 0 && (this.worldBossMap.dungeonSpawns?.length ?? 0) > 0) {
+          this.worldBossArenaStage = 'waiting_to_open';
+          this.worldBossArenaOpensAtMs = nowMs + 10_000;
+          this.worldBossArenaCountdown = 10;
+          this.setWorldBossArenaGateLocked(true);
+          this.spawnFloatingText(
+            this.px,
+            this.py - 28,
+            'ALL GUARDS SLAIN! GATE OPENS IN 10s!',
+            '#facc15',
+            1.25
+          );
+          this.persistence.onGameEvent?.({
+            text: 'All entrance guards defeated! Arena gate opens in 10 seconds!',
+            color: '#facc15',
+            rareDrop: true,
+          });
+          this.broadcastWorldBossLiveState(true);
+        }
+      } else if (this.worldBossArenaStage === 'waiting_to_open') {
+        this.worldBossArenaCountdown = Math.max(0, (this.worldBossArenaOpensAtMs - nowMs) / 1000);
+        if (nowMs >= this.worldBossArenaOpensAtMs) {
+          this.worldBossArenaStage = 'open_rush';
+          this.worldBossArenaLocksAtMs = nowMs + 15_000;
+          this.worldBossArenaCountdown = 15;
+          this.setWorldBossArenaGateLocked(false);
+          this.triggerShake(8, 0.35);
+          retroAudio.playLevelUp();
+          this.spawnFloatingText(
+            this.px,
+            this.py - 28,
+            'ARENA GATE OPEN! RUSH INSIDE (15s)!',
+            '#38bdf8',
+            1.3
+          );
+          this.persistence.onGameEvent?.({
+            text: 'The Arena Gate is OPEN! Hurry inside — it locks in 15 seconds!',
+            color: '#38bdf8',
+            rareDrop: true,
+          });
+          this.broadcastWorldBossLiveState(true);
+        }
+      } else if (this.worldBossArenaStage === 'open_rush') {
+        this.worldBossArenaCountdown = Math.max(0, (this.worldBossArenaLocksAtMs - nowMs) / 1000);
+        if (nowMs >= this.worldBossArenaLocksAtMs) {
+          this.worldBossArenaStage = 'locked';
+          this.worldBossArenaCountdown = 0;
+          this.setWorldBossArenaGateLocked(true);
+          this.spawnActiveWorldBoss(true);
+        }
       }
       return;
     }
 
-    const kraken = this.worldBossEnemies.find((e) => e.kind === 'world_boss_kraken');
-    if (!kraken) return;
+    const boss = this.findActiveWorldBossEntity();
+    if (!boss) return;
 
-    if (kraken.hitFlashTimer > 0) kraken.hitFlashTimer -= dt;
-    kraken.aiTimer += dt;
+    if (boss.hitFlashTimer > 0) boss.hitFlashTimer -= dt;
+    boss.aiTimer += dt;
 
+    if (boss.kind === 'world_boss_golem') {
+      this.updateIronGolemAI(boss, dt);
+      return;
+    }
+    if (boss.kind === 'world_boss_spider') {
+      this.updateGiantSpiderAI(boss, dt);
+      return;
+    }
+
+    // ---- Abyssal Kraken AI ----
+    const kraken = boss;
     if (this.worldBossPhaseState === 'SUBMERGED') {
-      // Kraken swims visibly around the deep ocean moat hugging the outer arena wall!
       this.worldBossWaterAngle += dt * 0.68;
       const acx = 55.5 * TILE_SIZE;
       const acy = 29.5 * TILE_SIZE;
@@ -9225,7 +12139,6 @@ export class GameEngine {
       kraken.x = acx + Math.cos(this.worldBossWaterAngle) * orbitR;
       kraken.y = acy + Math.sin(this.worldBossWaterAngle) * orbitR;
 
-      // Spawn churning white sea-foam & crimson wake droplets behind it as it swims
       this.worldBossSwimWakeTimer -= dt;
       if (this.worldBossSwimWakeTimer <= 0 && this.entityActionsEnabled) {
         this.worldBossSwimWakeTimer = 0.055;
@@ -9243,14 +12156,12 @@ export class GameEngine {
           maxAge: randRange(0.45, 0.8),
         });
       }
-
-      // Verify no stale missing IDs keep the phase stuck
       for (const id of Array.from(this.worldBossWaveMiniIds)) {
         if (!this.worldBossEnemies.some((en) => en.id === id)) {
           this.worldBossWaveMiniIds.delete(id);
         }
       }
-      this.checkKrakenSubmergeWaveClear();
+      this.checkWorldBossPhaseWaveClear();
       return;
     }
 
@@ -9264,6 +12175,7 @@ export class GameEngine {
           kind: 'world_event',
           type: 'world_boss_sync',
           action: 'phase_change',
+          bossId: 'kraken',
           uid: this.accountUid ?? undefined,
           bossPhase: 'FIGHT_NORMAL',
         });
@@ -9271,17 +12183,16 @@ export class GameEngine {
       return;
     }
 
-    // Normal Active Boss Fight: subtle menacing sway around center altar + random tentacle slams + occasional radial splash
     const acx = 55.5 * TILE_SIZE;
     const acy = 29.5 * TILE_SIZE;
     kraken.x = acx + Math.cos(kraken.aiTimer * 0.55) * 2.6 * TILE_SIZE;
     kraken.y = acy + Math.sin(kraken.aiTimer * 0.72) * 2.1 * TILE_SIZE;
 
+    const dmgFactor = boss.dmgScale ?? 1.0;
     const hpPct = kraken.hp / kraken.maxHp;
     this.worldBossTentacleTimer -= dt;
     if (this.worldBossTentacleTimer <= 0) {
       this.worldBossTentacleTimer = hpPct < 0.45 ? randRange(0.45, 0.72) : randRange(0.68, 1.05);
-      // Spawn 1–2 random ground tentacle slams with clear 1.35s dodge warning telegraphs!
       const slamCount = hpPct < 0.5 ? 2 : 1;
       for (let s = 0; s < slamCount; s++) {
         let tx = acx;
@@ -9295,7 +12206,6 @@ export class GameEngine {
           tx = acx + Math.cos(ang) * dist;
           ty = acy + Math.sin(ang) * dist;
         }
-        // Pick the Kraken's own tentacle socket (0..9) pointing closest toward target (tx, ty)
         const busySockets = new Set<number>();
         for (const tg of this.telegraphs) {
           if (tg.mapId === 'WORLD_BOSS' && tg.kind === 'tentacle' && tg.tentacleIndex !== undefined) {
@@ -9317,7 +12227,6 @@ export class GameEngine {
             bestIdx = i;
           }
         }
-
         this.telegraphs.push({
           id: this.nextEntityId++,
           mapId: 'WORLD_BOSS',
@@ -9326,7 +12235,7 @@ export class GameEngine {
           radius: 58,
           age: 0,
           duration: 1.35,
-          damage: 145,
+          damage: Math.round(145 * dmgFactor),
           color: '#f43f5e',
           kind: 'tentacle',
           sourceName: 'Abyssal Kraken Tentacle',
@@ -9335,7 +12244,6 @@ export class GameEngine {
       }
     }
 
-    // Periodic radial abyssal ink orb ring
     kraken.fireTimer -= dt;
     if (kraken.fireTimer <= 0) {
       kraken.fireTimer = hpPct < 0.45 ? 1.85 : 2.35;
@@ -9349,7 +12257,7 @@ export class GameEngine {
           offset + (i * Math.PI * 2) / count,
           5.6,
           12,
-          76,
+          Math.round(76 * dmgFactor),
           i % 2 === 0 ? '#a855f7' : '#22d3ee',
           6.5,
           'Abyssal Kraken'
@@ -9358,32 +12266,447 @@ export class GameEngine {
     }
   }
 
-  private renderBeachWorldBossGate(
+  private updateIronGolemAI(golem: EnemyEntity, dt: number) {
+    const acx = 55.5 * TILE_SIZE;
+    const acy = 29.5 * TILE_SIZE;
+
+    if (this.worldBossPhaseState === 'DAZED') {
+      this.worldBossDazedTimer -= dt;
+      if (this.worldBossDazedTimer <= 0) {
+        this.worldBossPhaseState = 'NORMAL';
+        this.worldBossDazedTimer = 0;
+        this.spawnFloatingText(golem.x, golem.y - 128, 'TITAN REAWAKENS!', '#f59e0b', 1.25);
+        this.persistence.onWorldEvent?.({
+          kind: 'world_event',
+          type: 'world_boss_sync',
+          action: 'phase_change',
+          bossId: 'iron_golem',
+          bossPhase: 'FIGHT_NORMAL',
+          uid: this.accountUid ?? undefined,
+        });
+      }
+      return;
+    }
+
+    const aliveMinions = this.worldBossEnemies.filter((m) => m.kind === 'golem_minion').length;
+    if (aliveMinions > 0 && this.worldBossPhaseState === 'NORMAL') {
+      this.worldBossPhaseState = 'SHIELDED';
+    } else if (aliveMinions === 0 && this.worldBossPhaseState === 'SHIELDED') {
+      this.checkWorldBossPhaseWaveClear();
+      return;
+    }
+
+    const dmgFactor = (golem.dmgScale ?? 1.25) / 1.25;
+
+    // Heavy menacing center-stomp cataclysm mechanic (run to the Colosseum edge!)
+    if (this.golemSlamPhase === 'walking_center') {
+      const dx = acx - golem.x;
+      const dy = acy - golem.y;
+      const dist = Math.hypot(dx, dy);
+      const strideSpeed = this.worldBossEnraged ? 275 : 195;
+      if (dist <= 12) {
+        golem.x = acx;
+        golem.y = acy;
+        this.golemSlamPhase = 'charging';
+        this.golemSlamTimer = 0;
+        // Enraged stomp charges significantly faster (3.15s vs 4.8s) while still giving low-tier armor players time to reach the edge
+        this.golemSlamDuration = this.worldBossEnraged ? 3.15 : 4.8;
+        this.golemSlamRumbleTimer = 0;
+        // Clear any smaller competing colosseum_slam telegraph
+        this.telegraphs = this.telegraphs.filter(
+          (tg) => !(tg.mapId === 'WORLD_BOSS' && tg.kind === 'colosseum_slam')
+        );
+        this.telegraphs.push({
+          id: this.nextEntityId++,
+          mapId: 'WORLD_BOSS',
+          x: acx,
+          y: acy,
+          radius: 456,
+          age: 0,
+          duration: this.golemSlamDuration,
+          damage: Math.round((this.worldBossEnraged ? 320 : 280) * dmgFactor),
+          color: '#f59e0b',
+          kind: 'colosseum_slam',
+          burstCount: 24,
+          burstSpeed: 6.4,
+          sourceName: 'Iron Titan Colossal Stomp',
+        });
+        this.spawnFloatingText(
+          acx,
+          acy - 134,
+          this.worldBossEnraged ? 'ENRAGED STOMP — RUN TO EDGE!' : 'RUN TO THE EDGE! COLOSSAL STOMP!',
+          this.worldBossEnraged ? '#fca5a5' : '#fef08a',
+          1.45
+        );
+        this.triggerShake(7, 0.3);
+      } else {
+        const step = Math.min(dist, strideSpeed * dt);
+        golem.x += (dx / dist) * step;
+        golem.y += (dy / dist) * step;
+      }
+      return;
+    }
+
+    if (this.golemSlamPhase === 'charging') {
+      golem.x = acx;
+      golem.y = acy;
+      this.golemSlamTimer += dt;
+      // Rising tension rumble shake & molten sparks gathering beneath the lifted iron foot
+      this.golemSlamRumbleTimer -= dt;
+      const chargePct = Math.min(1, this.golemSlamTimer / this.golemSlamDuration);
+      if (chargePct > 0.45 && this.golemSlamRumbleTimer <= 0) {
+        this.golemSlamRumbleTimer = chargePct > 0.78 ? 0.16 : 0.32;
+        this.triggerShake(2.2 + chargePct * 5.2, 0.16);
+      }
+      if (this.entityActionsEnabled && Math.random() < 0.35 + chargePct * 0.45) {
+        const pa = Math.random() * Math.PI * 2;
+        const pr = 22 + Math.random() * 44;
+        this.particles.push({
+          x: acx + this.golemStompLeg * 26 + Math.cos(pa) * pr,
+          y: acy + 38 + Math.sin(pa) * (pr * 0.45),
+          vx: -Math.cos(pa) * 32,
+          vy: -36 - Math.random() * 42,
+          color: Math.random() < 0.5 ? '#fef08a' : '#f97316',
+          size: 3.2,
+          age: 0,
+          maxAge: 0.45,
+        });
+      }
+      // Failsafe: if telegraph was cleared externally, exit charging cleanly
+      if (this.golemSlamTimer >= this.golemSlamDuration + 0.35) {
+        this.golemSlamPhase = 'idle';
+        this.golemSlamTimer = 0;
+        this.golemSlamCooldown = this.worldBossEnraged ? 11.5 : 16.5;
+      }
+      return;
+    }
+
+    // Trigger periodic march to center for the colossal blowing stomp
+    this.golemSlamCooldown -= dt;
+    if (this.golemSlamCooldown <= 0) {
+      this.golemSlamPhase = 'walking_center';
+      this.spawnFloatingText(
+        golem.x,
+        golem.y - 130,
+        'TITAN MARCHES TO THE CENTER!',
+        '#fb923c',
+        1.35
+      );
+      return;
+    }
+
+    // Heavy menacing patrol stride around the Colosseum pit
+    const hpPct = golem.hp / golem.maxHp;
+    const speedFactor = this.worldBossEnraged || hpPct < 0.45 ? 1.3 : 1.0;
+    const targetX = acx + Math.cos(golem.aiTimer * 0.42 * speedFactor) * 4.5 * TILE_SIZE;
+    const targetY = acy + Math.sin(golem.aiTimer * 0.56 * speedFactor) * 3.1 * TILE_SIZE;
+    golem.x += (targetX - golem.x) * Math.min(1, dt * 1.4);
+    golem.y += (targetY - golem.y) * Math.min(1, dt * 1.4);
+
+    // 1. Falling Anvil Strikes aimed at player & arena pit
+    this.worldBossAbilityTimer -= dt;
+    if (this.worldBossAbilityTimer <= 0) {
+      this.worldBossAbilityTimer = this.worldBossEnraged ? 1.35 : 1.95;
+      const count = this.worldBossEnraged ? 3 : 2;
+      for (let i = 0; i < count; i++) {
+        const aimPlayer = i === 0 && Math.hypot(this.px - acx, this.py - acy) < 17 * TILE_SIZE;
+        const tx = aimPlayer
+          ? this.px + randRange(-52, 52)
+          : acx + randRange(-12, 12) * TILE_SIZE;
+        const ty = aimPlayer
+          ? this.py + randRange(-52, 52)
+          : acy + randRange(-9, 9) * TILE_SIZE;
+        this.telegraphs.push({
+          id: this.nextEntityId++,
+          mapId: 'WORLD_BOSS',
+          x: tx,
+          y: ty,
+          radius: 62,
+          age: 0,
+          duration: 1.3,
+          damage: Math.round(160 * dmgFactor),
+          color: '#f59e0b',
+          kind: 'anvil',
+          burstCount: this.worldBossEnraged ? 8 : 6,
+          burstSpeed: 5.4,
+          sourceName: 'Iron Titan Falling Anvil',
+        });
+      }
+    }
+
+    // 2. Ground Slam Shockwave rings
+    this.worldBossSpecialTimer -= dt;
+    if (this.worldBossSpecialTimer <= 0) {
+      this.worldBossSpecialTimer = this.worldBossEnraged ? 3.2 : 4.2;
+      this.telegraphs.push({
+        id: this.nextEntityId++,
+        mapId: 'WORLD_BOSS',
+        x: golem.x,
+        y: golem.y,
+        radius: 138,
+        age: 0,
+        duration: 1.25,
+        damage: Math.round(145 * dmgFactor),
+        color: '#ef4444',
+        kind: 'slam',
+        burstCount: 16,
+        burstSpeed: 6.2,
+        sourceName: 'Iron Titan Seismic Slam',
+      });
+    }
+
+    // 3. Radial Molten Iron Gear Volley & aimed boulder shots
+    golem.fireTimer -= dt;
+    if (golem.fireTimer <= 0) {
+      golem.fireTimer = this.worldBossEnraged ? 1.55 : 2.1;
+      golem.patternStep++;
+      const angToPlayer = Math.atan2(this.py - golem.y, this.px - golem.x);
+      if (golem.patternStep % 2 === 0) {
+        const count = this.worldBossEnraged ? 16 : 12;
+        const offset = golem.patternStep * 0.28;
+        for (let i = 0; i < count; i++) {
+          this.spawnEnemyBullet(
+            golem.x,
+            golem.y,
+            offset + (i * Math.PI * 2) / count,
+            5.8,
+            13,
+            Math.round(82 * dmgFactor),
+            i % 2 === 0 ? '#f59e0b' : '#ef4444',
+            7.2,
+            'Iron Titan Golem'
+          );
+        }
+      } else {
+        for (let i = -2; i <= 2; i++) {
+          this.spawnEnemyBullet(
+            golem.x,
+            golem.y,
+            angToPlayer + i * 0.19,
+            7.4,
+            14,
+            Math.round(92 * dmgFactor),
+            '#fbbf24',
+            8.0,
+            'Iron Titan Golem'
+          );
+        }
+      }
+    }
+  }
+
+  private updateGiantSpiderAI(spider: EnemyEntity, dt: number) {
+    const acx = 55.5 * TILE_SIZE;
+    const acy = 29.5 * TILE_SIZE;
+
+    if (this.worldBossPhaseState === 'DAZED') {
+      this.worldBossDazedTimer -= dt;
+      if (this.worldBossDazedTimer <= 0) {
+        this.worldBossPhaseState = 'NORMAL';
+        this.worldBossDazedTimer = 0;
+        this.spawnFloatingText(spider.x, spider.y - 128, 'QUEEN ARACHNA RECOVERS!', '#4ade80', 1.25);
+        this.persistence.onWorldEvent?.({
+          kind: 'world_event',
+          type: 'world_boss_sync',
+          action: 'phase_change',
+          bossId: 'giant_spider',
+          bossPhase: 'FIGHT_NORMAL',
+          uid: this.accountUid ?? undefined,
+        });
+      }
+      return;
+    }
+
+    if (this.worldBossPhaseState === 'SHIELDED') {
+      for (const id of Array.from(this.worldBossWaveMiniIds)) {
+        if (!this.worldBossEnemies.some((en) => en.id === id)) {
+          this.worldBossWaveMiniIds.delete(id);
+        }
+      }
+      this.checkWorldBossPhaseWaveClear();
+      return;
+    }
+
+    const dmgFactor = (spider.dmgScale ?? 1.2) / 1.2;
+    const hpPct = spider.hp / spider.maxHp;
+    const fast = this.worldBossEnraged || hpPct < 0.4;
+    // Agile stalking figure-eight movement around the webbed lair
+    spider.x = acx + Math.sin(spider.aiTimer * (fast ? 0.92 : 0.68)) * 5.2 * TILE_SIZE;
+    spider.y = acy + Math.sin(spider.aiTimer * (fast ? 1.84 : 1.36)) * 2.8 * TILE_SIZE;
+
+    // 1. Sticky Web Trap Telegraphs (detonate into lingering slowing web zones!)
+    this.worldBossAbilityTimer -= dt;
+    if (this.worldBossAbilityTimer <= 0) {
+      this.worldBossAbilityTimer = fast ? 2.1 : 2.9;
+      const traps = fast ? 2 : 1;
+      for (let i = 0; i < traps; i++) {
+        const tx =
+          i === 0 && Math.hypot(this.px - acx, this.py - acy) < 16.5 * TILE_SIZE
+            ? this.px + randRange(-40, 40)
+            : acx + randRange(-10, 10) * TILE_SIZE;
+        const ty =
+          i === 0 && Math.hypot(this.px - acx, this.py - acy) < 16.5 * TILE_SIZE
+            ? this.py + randRange(-40, 40)
+            : acy + randRange(-8, 8) * TILE_SIZE;
+        this.telegraphs.push({
+          id: this.nextEntityId++,
+          mapId: 'WORLD_BOSS',
+          x: tx,
+          y: ty,
+          radius: 74,
+          age: 0,
+          duration: 1.2,
+          damage: Math.round(92 * dmgFactor),
+          color: '#e2e8f0',
+          kind: 'web',
+          burstCount: 8,
+          burstSpeed: 4.8,
+          sourceName: 'Brood Queen Web Trap',
+        });
+      }
+    }
+
+    // 2. Lobbed Venom Pool Bomb
+    this.worldBossSpecialTimer -= dt;
+    if (this.worldBossSpecialTimer <= 0) {
+      this.worldBossSpecialTimer = fast ? 3.0 : 4.1;
+      this.projectiles.push({
+        id: this.nextEntityId++,
+        fromPlayer: false,
+        x: spider.x,
+        y: spider.y,
+        vx: spider.x,
+        vy: spider.y,
+        baseAngle: 0,
+        speed: 0,
+        age: 0,
+        maxAge: 1.15,
+        damage: Math.round(88 * dmgFactor),
+        radius: 12,
+        color: '#4ade80',
+        spriteId: 'proj_enemy',
+        isBomb: true,
+        bombTargetX: this.px + randRange(-44, 44),
+        bombTargetY: this.py + randRange(-44, 44),
+        bombFuse: 1.15,
+        bombSubDmg: Math.round(68 * dmgFactor),
+        isHazardBomb: true,
+        hazardKind: 'poison',
+        hazardRadius: 58,
+        hazardDuration: 5.5,
+        hazardDamage: Math.round(26 * dmgFactor),
+        sourceName: 'Brood Queen Venom Pool',
+      });
+    }
+
+    // 3. Alternating Sticky Web Fan Barrage & Poison Fang Ring
+    spider.fireTimer -= dt;
+    if (spider.fireTimer <= 0) {
+      spider.fireTimer = fast ? 1.3 : 1.75;
+      spider.patternStep++;
+      const angToPlayer = Math.atan2(this.py - spider.y, this.px - spider.x);
+      if (spider.patternStep % 2 === 0) {
+        // Wide fan of slowing silk web shots!
+        const half = fast ? 3 : 2;
+        for (let i = -half; i <= half; i++) {
+          this.spawnEnemyBullet(
+            spider.x,
+            spider.y,
+            angToPlayer + i * 0.21,
+            6.5,
+            13,
+            Math.round(64 * dmgFactor),
+            '#f1f5f9',
+            6.5,
+            'Brood Queen Silk Web',
+            { isWeb: true, slowDuration: 2.3 }
+          );
+        }
+      } else {
+        const count = fast ? 14 : 10;
+        const offset = spider.patternStep * 0.35;
+        for (let i = 0; i < count; i++) {
+          this.spawnEnemyBullet(
+            spider.x,
+            spider.y,
+            offset + (i * Math.PI * 2) / count,
+            6.1,
+            12,
+            Math.round(72 * dmgFactor),
+            i % 2 === 0 ? '#4ade80' : '#a855f7',
+            6.0,
+            'Brood Queen Venom'
+          );
+        }
+      }
+    }
+  }
+
+  private renderWorldBossGate(
     ctx: CanvasRenderingContext2D,
     sx: number,
     sy: number,
+    bossId: WorldBossId,
     wb: WorldBossHudState
   ) {
+    const isActive = wb.gateOpen && bossId === this.activeWorldBossId;
+    const theme =
+      bossId === 'iron_golem'
+        ? {
+            auraOpen: 'rgba(245, 158, 11, 0.3)',
+            auraClosed: 'rgba(120, 53, 15, 0.22)',
+            strokeOpen: '#fbbf24',
+            strokeClosed: '#92400e',
+            crest: '#f59e0b',
+            labelOpen: 'IRON COLOSSEUM — OPEN!',
+            labelClosed: 'COLOSSEUM GATE',
+            promptOpen: 'PRESS [F] TO ENTER COLOSSEUM',
+            gradA: 'rgba(254, 243, 199, ',
+            gradB: 'rgba(245, 158, 11, ',
+          }
+        : bossId === 'giant_spider'
+        ? {
+            auraOpen: 'rgba(74, 222, 128, 0.28)',
+            auraClosed: 'rgba(20, 83, 45, 0.24)',
+            strokeOpen: '#4ade80',
+            strokeClosed: '#166534',
+            crest: '#e2e8f0',
+            labelOpen: 'SPIDER LAIR — OPEN!',
+            labelClosed: 'SPIDER LAIR GATE',
+            promptOpen: 'PRESS [F] TO ENTER LAIR',
+            gradA: 'rgba(240, 253, 244, ',
+            gradB: 'rgba(34, 197, 94, ',
+          }
+        : {
+            auraOpen: 'rgba(34, 211, 238, 0.28)',
+            auraClosed: 'rgba(126, 34, 206, 0.22)',
+            strokeOpen: '#22d3ee',
+            strokeClosed: '#a855f7',
+            crest: '#38bdf8',
+            labelOpen: 'KRAKEN GATE — OPEN!',
+            labelClosed: 'WORLD BOSS GATE',
+            promptOpen: 'PRESS [F] TO ENTER BRIDGE',
+            gradA: 'rgba(186, 230, 253, ',
+            gradB: 'rgba(168, 85, 247, ',
+          };
+
     ctx.save();
-    // Ground aura shadow
-    ctx.fillStyle = wb.gateOpen ? 'rgba(34, 211, 238, 0.28)' : 'rgba(126, 34, 206, 0.22)';
+    ctx.fillStyle = isActive ? theme.auraOpen : theme.auraClosed;
     ctx.beginPath();
     ctx.ellipse(sx, sy + 20, 74, 22, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Inner archway portal (glowing cyan vortex when OPEN, dark abyss iron bars when CLOSED)
-    if (wb.gateOpen) {
+    if (isActive) {
       const pulse = 0.78 + Math.sin(this.animTime * 6) * 0.2;
       const grad = ctx.createRadialGradient(sx, sy - 14, 6, sx, sy - 14, 48);
-      grad.addColorStop(0, `rgba(186, 230, 253, ${0.95 * pulse})`);
-      grad.addColorStop(0.5, `rgba(168, 85, 247, ${0.85 * pulse})`);
-      grad.addColorStop(1, 'rgba(30, 27, 75, 0.92)');
+      grad.addColorStop(0, `${theme.gradA}${0.95 * pulse})`);
+      grad.addColorStop(0.5, `${theme.gradB}${0.85 * pulse})`);
+      grad.addColorStop(1, 'rgba(15, 23, 42, 0.92)');
       ctx.fillStyle = grad;
       ctx.fillRect(sx - 44, sy - 58, 88, 76);
     } else {
       ctx.fillStyle = '#0c0f1a';
       ctx.fillRect(sx - 44, sy - 58, 88, 76);
-      // Heavy iron portcullis bars
       ctx.fillStyle = '#475569';
       for (let bx = -36; bx <= 36; bx += 12) {
         ctx.fillRect(sx + bx - 2.5, sy - 58, 5, 76);
@@ -9391,45 +12714,66 @@ export class GameEngine {
       ctx.fillStyle = '#334155';
       ctx.fillRect(sx - 44, sy - 40, 88, 6);
       ctx.fillRect(sx - 44, sy - 16, 88, 6);
+      if (bossId === 'giant_spider') {
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.45)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(sx - 42, sy - 56);
+        ctx.lineTo(sx + 42, sy + 14);
+        ctx.moveTo(sx + 42, sy - 56);
+        ctx.lineTo(sx - 42, sy + 14);
+        ctx.stroke();
+      }
     }
 
-    // Massive Stone Towers & Arch Frame
     ctx.fillStyle = '#1e293b';
     ctx.fillRect(sx - 66, sy - 74, 24, 96);
     ctx.fillRect(sx + 42, sy - 74, 24, 96);
     ctx.fillRect(sx - 70, sy - 86, 140, 30);
-    ctx.strokeStyle = wb.gateOpen ? '#22d3ee' : '#a855f7';
+    ctx.strokeStyle = isActive ? theme.strokeOpen : theme.strokeClosed;
     ctx.lineWidth = 2.5;
     ctx.strokeRect(sx - 70, sy - 86, 140, 30);
     ctx.strokeRect(sx - 66, sy - 74, 24, 96);
     ctx.strokeRect(sx + 42, sy - 74, 24, 96);
 
-    // Kraken Emblem Crest on Arch Header
-    ctx.fillStyle = wb.gateOpen ? '#38bdf8' : '#c084fc';
+    // Distinct emblem crest per boss gate
+    ctx.fillStyle = isActive ? theme.crest : theme.strokeClosed;
     ctx.beginPath();
     ctx.arc(sx, sy - 71, 10, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = '#fef08a';
-    ctx.fillRect(sx - 5, sy - 73, 3, 3);
-    ctx.fillRect(sx + 2, sy - 73, 3, 3);
+    if (bossId === 'giant_spider') {
+      ctx.fillRect(sx - 5, sy - 74, 2, 2);
+      ctx.fillRect(sx + 3, sy - 74, 2, 2);
+      ctx.fillRect(sx - 2, sy - 70, 2, 2);
+      ctx.fillRect(sx + 1, sy - 70, 2, 2);
+    } else if (bossId === 'iron_golem') {
+      ctx.fillRect(sx - 6, sy - 73, 12, 3);
+    } else {
+      ctx.fillRect(sx - 5, sy - 73, 3, 3);
+      ctx.fillRect(sx + 2, sy - 73, 3, 3);
+    }
 
-    // Overhead status text
     this.drawOutlinedText(
       ctx,
-      wb.gateOpen ? 'WORLD BOSS GATE — OPEN!' : 'WORLD BOSS GATE',
+      isActive ? theme.labelOpen : theme.labelClosed,
       sx,
       sy - 102,
-      wb.gateOpen ? '#38bdf8' : '#e879f9',
+      isActive ? theme.strokeOpen : '#cbd5e1',
       'bold 13px ui-monospace, monospace',
       'center',
       3.5
     );
     this.drawOutlinedText(
       ctx,
-      wb.gateOpen ? 'PRESS [F] TO ENTER BRIDGE' : wb.timerLabel.toUpperCase(),
+      isActive
+        ? theme.promptOpen
+        : wb.gateOpen
+        ? 'SEALED THIS HOUR'
+        : wb.timerLabel.toUpperCase(),
       sx,
       sy - 88,
-      wb.gateOpen ? '#fde047' : '#cbd5e1',
+      isActive ? '#fde047' : '#94a3b8',
       'bold 10px ui-monospace, monospace',
       'center',
       3
@@ -9437,12 +12781,1203 @@ export class GameEngine {
     ctx.restore();
   }
 
-  private renderArenaGateBarrier(ctx: CanvasRenderingContext2D, sx: number, sy: number) {
-    if (!this.worldBossArenaLocked) {
-      // Open archway banner
+  private renderWorldBossGolem(
+    ctx: CanvasRenderingContext2D,
+    e: EnemyEntity,
+    shakeX: number,
+    shakeY: number
+  ) {
+    const sc = this.worldToScreen(e.x, e.y);
+    const x = sc.x + shakeX;
+    const y = sc.y + shakeY;
+    const t = this.animTime;
+    const isDazed = this.worldBossPhaseState === 'DAZED';
+    const minions = this.worldBossEnemies.filter((m) => m.kind === 'golem_minion');
+    const shielded = minions.length > 0;
+    const enraged = this.worldBossEnraged || e.hp / e.maxHp < 0.4;
+    const hit = e.hitFlashTimer > 0;
+
+    // Stomp slam animation progress (slow menacing lift -> brief hover -> brutal crash)
+    let stompLift = 0;
+    let bodyTilt = 0;
+    let stompCharge = 0;
+    if (this.golemSlamPhase === 'charging') {
+      const p = Math.min(1, this.golemSlamTimer / this.golemSlamDuration);
+      stompCharge = p;
+      if (p < 0.78) {
+        const u = p / 0.78;
+        stompLift = (1 - Math.pow(1 - u, 2.2)) * 42;
+        bodyTilt = -this.golemStompLeg * u * 0.14;
+      } else if (p < 0.90) {
+        stompLift = 42 + Math.sin(t * 28) * 1.8;
+        bodyTilt = -this.golemStompLeg * 0.14;
+      } else {
+        const u = (p - 0.90) / 0.10;
+        stompLift = 42 * (1 - u * u);
+        bodyTilt = -this.golemStompLeg * 0.14 * (1 - u);
+      }
+    }
+
+    const walkBob =
+      this.golemSlamPhase === 'walking_center'
+        ? Math.sin(t * 6.5) * 4.5
+        : this.golemSlamPhase === 'charging'
+        ? -stompLift * 0.22
+        : isDazed
+        ? 8
+        : Math.sin(t * 2.4) * 3.8;
+    const furnaceHot = stompCharge > 0 ? Math.min(1, 0.35 + stompCharge * 0.85) : enraged ? 0.75 : 0.3;
+
+    // 1. Draw glowing energy light beams from each living Guard Minion directly into the Shield!
+    if (shielded) {
+      const shieldScreenRx = 92 * 1.42;
+      const shieldScreenRy = 86 * 1.42;
+      const shieldCy = y - 22 * 1.42 + walkBob * 1.42;
+      ctx.save();
+      for (const m of minions) {
+        const msc = this.worldToScreen(m.x, m.y);
+        const mx = msc.x + shakeX;
+        const my = msc.y + shakeY - 6;
+        const ang = Math.atan2(my - shieldCy, mx - x);
+        // Anchor beam neatly onto the outer rim of the Golem's runic shield dome
+        const ax = x + Math.cos(ang) * shieldScreenRx;
+        const ay = shieldCy + Math.sin(ang) * shieldScreenRy;
+        const beamPulse = 0.78 + Math.sin(t * 8.5 + m.id) * 0.22;
+
+        // Ground source channel ring beneath minion
+        ctx.strokeStyle = `rgba(251, 191, 36, ${0.65 * beamPulse})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(mx, my + 12, 26, 13, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Outer wide amber energy beam (shadowBlur-free for crisp 60fps rendering)
+        ctx.strokeStyle = `rgba(245, 158, 11, ${0.38 * beamPulse})`;
+        ctx.lineWidth = 14;
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(ax, ay);
+        ctx.stroke();
+
+        // Mid golden plasma flow stream
+        ctx.strokeStyle = `rgba(253, 224, 71, ${0.78 * beamPulse})`;
+        ctx.lineWidth = 5.5;
+        ctx.setLineDash([16, 10]);
+        ctx.lineDashOffset = t * 88;
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(ax, ay);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Crisp white-hot inner core beam
+        ctx.strokeStyle = `rgba(255, 251, 235, ${0.95 * beamPulse})`;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(ax, ay);
+        ctx.stroke();
+
+        // Glowing minion chest emitter flare
+        ctx.fillStyle = '#fef3c7';
+        ctx.beginPath();
+        ctx.arc(mx, my, 8 + beamPulse * 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Shield impact anchor rune flare where the minion beam hits the shield!
+        ctx.fillStyle = '#fef9c3';
+        ctx.beginPath();
+        ctx.arc(ax, ay, 11 + beamPulse * 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(ax, ay, 17 + beamPulse * 5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1.42, 1.42);
+    ctx.rotate(bodyTilt);
+    ctx.translate(-x, -y);
+
+    const armorDark = hit ? '#f8fafc' : '#11161f';
+    const armorMid = hit ? '#ffffff' : '#252e3d';
+    const armorHi = hit ? '#ffffff' : '#4b5563';
+    const trimGold = hit ? '#fef08a' : enraged ? '#991b1b' : '#78350f';
+    const lavaColor = isDazed
+      ? '#fde047'
+      : enraged || stompCharge > 0.5
+      ? '#ff4500'
+      : '#f97316';
+    const coreHot = isDazed ? '#fef9c3' : stompCharge > 0.55 ? '#ffffff' : '#fed7aa';
+
+    // 2. Heavy Abyssal Ground Shadow & Scorched Magma Fissure Ring
+    const shGrad = ctx.createRadialGradient(x, y + 48, 12, x, y + 48, 96);
+    shGrad.addColorStop(0, 'rgba(3, 4, 8, 0.78)');
+    shGrad.addColorStop(0.65, 'rgba(9, 7, 12, 0.45)');
+    shGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = shGrad;
+    ctx.beginPath();
+    ctx.ellipse(x, y + 48, 96, 33, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Glowing foot-strike target crack beneath the raised stomp foot
+    if (stompCharge > 0) {
+      const fx = x + this.golemStompLeg * 25;
+      const fy = y + 46;
+      const gGrad = ctx.createRadialGradient(fx, fy, 4, fx, fy, 44 + stompCharge * 22);
+      gGrad.addColorStop(0, `rgba(254, 240, 138, ${0.45 + stompCharge * 0.5})`);
+      gGrad.addColorStop(0.5, `rgba(249, 115, 22, ${0.35 + stompCharge * 0.4})`);
+      gGrad.addColorStop(1, 'rgba(220, 38, 38, 0)');
+      ctx.fillStyle = gGrad;
+      ctx.beginPath();
+      ctx.ellipse(fx, fy, 44 + stompCharge * 22, 18 + stompCharge * 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Subtle scorched forge runes etched in the sand beneath him
+    ctx.strokeStyle = enraged
+      ? `rgba(239, 68, 68, ${0.4 + Math.sin(t * 9) * 0.25})`
+      : `rgba(249, 115, 22, ${0.28 + furnaceHot * 0.35})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(x, y + 46, 86, 28, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 3. Sculpted Articulated Pillar Legs & Heavy Flanged Siege Boots (animated stomp lift!)
+    for (const side of [-1, 1] as const) {
+      const isStompFoot = side === this.golemStompLeg && this.golemSlamPhase === 'charging';
+      const lift = isStompFoot
+        ? stompLift
+        : this.golemSlamPhase === 'walking_center'
+        ? Math.max(0, Math.sin(t * 6.5 + side * 1.5)) * 10
+        : 0;
+      const lx = x + side * 26;
+      const ly = y + 10 - lift;
+
+      // Upper thigh piston
+      ctx.fillStyle = armorDark;
+      ctx.strokeStyle = '#05070b';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(lx - 15, ly - 6 + walkBob * 0.4);
+      ctx.lineTo(lx + 15, ly - 6 + walkBob * 0.4);
+      ctx.lineTo(lx + 18, ly + 22);
+      ctx.lineTo(lx - 18, ly + 22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Flanged angular knee guard plate
+      ctx.fillStyle = armorMid;
+      ctx.beginPath();
+      ctx.moveTo(lx, ly + 4);
+      ctx.lineTo(lx + 17, ly + 12);
+      ctx.lineTo(lx + 13, ly + 24);
+      ctx.lineTo(lx, ly + 29);
+      ctx.lineTo(lx - 13, ly + 24);
+      ctx.lineTo(lx - 17, ly + 12);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Molten joint slit
+      ctx.fillStyle = lavaColor;
+      ctx.fillRect(lx - 6, ly + 15, 12, 3);
+
+      // Massive armored sabaton boot
+      ctx.fillStyle = armorDark;
+      ctx.beginPath();
+      ctx.moveTo(lx - 20, ly + 22);
+      ctx.lineTo(lx + 20, ly + 22);
+      ctx.lineTo(lx + 24, ly + 42);
+      ctx.lineTo(lx - 24, ly + 42);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Steel toe claw ridge
+      ctx.fillStyle = armorHi;
+      ctx.beginPath();
+      ctx.moveTo(lx - 18, ly + 35);
+      ctx.lineTo(lx + 18, ly + 35);
+      ctx.lineTo(lx + 22, ly + 43);
+      ctx.lineTo(lx - 22, ly + 43);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Glowing incandescent blast charge on the underside of the raised stomp foot!
+      if (isStompFoot && stompCharge > 0.08) {
+        ctx.fillStyle = `rgba(249, 115, 22, ${0.32 + stompCharge * 0.28})`;
+        ctx.beginPath();
+        ctx.ellipse(lx, ly + 42, 28, 10 + stompCharge * 5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = stompCharge > 0.72 ? '#fef9c3' : '#f97316';
+        ctx.beginPath();
+        ctx.ellipse(lx, ly + 42, 22, 6 + stompCharge * 4, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 4. Twin Dorsal Forge Smokestacks rising behind his shoulders
+    for (const side of [-1, 1] as const) {
+      const sx = x + side * 44;
+      const sy = y - 62 + walkBob;
+      ctx.fillStyle = armorDark;
+      ctx.strokeStyle = '#05070b';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(sx - 9, sy + 18);
+      ctx.lineTo(sx - 13, sy - 26);
+      ctx.lineTo(sx + 9, sy - 26);
+      ctx.lineTo(sx + 11, sy + 18);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Jagged exhaust grate glow
+      ctx.fillStyle = enraged || stompCharge > 0.4 ? '#fef08a' : '#f97316';
+      ctx.fillRect(sx - 10, sy - 28, 17, 5);
+    }
+
+    // 5. Towering Beveled Dread-Fortress Torso & Sunken Furnace Core
+    const torsoGrad = ctx.createLinearGradient(x - 62, y - 60 + walkBob, x + 62, y + 20 + walkBob);
+    torsoGrad.addColorStop(0, hit ? '#ffffff' : '#3a4659');
+    torsoGrad.addColorStop(0.5, armorMid);
+    torsoGrad.addColorStop(1, armorDark);
+    ctx.fillStyle = torsoGrad;
+    ctx.strokeStyle = '#05070b';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(x - 70, y - 54 + walkBob);
+    ctx.lineTo(x - 24, y - 66 + walkBob);
+    ctx.lineTo(x + 24, y - 66 + walkBob);
+    ctx.lineTo(x + 70, y - 54 + walkBob);
+    ctx.lineTo(x + 56, y - 4 + walkBob);
+    ctx.lineTo(x + 34, y + 18 + walkBob);
+    ctx.lineTo(x - 34, y + 18 + walkBob);
+    ctx.lineTo(x - 56, y - 4 + walkBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Heavy forged bronze/iron waist girdle & armored tassets
+    ctx.fillStyle = trimGold;
+    ctx.beginPath();
+    ctx.moveTo(x - 38, y + 4 + walkBob);
+    ctx.lineTo(x + 38, y + 4 + walkBob);
+    ctx.lineTo(x + 30, y + 22 + walkBob);
+    ctx.lineTo(x, y + 29 + walkBob);
+    ctx.lineTo(x - 30, y + 22 + walkBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Glowing magma fissure veins radiating across chest armor
+    ctx.strokeStyle = lavaColor;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(x - 52, y - 40 + walkBob);
+    ctx.lineTo(x - 26, y - 24 + walkBob);
+    ctx.lineTo(x - 36, y - 4 + walkBob);
+    ctx.moveTo(x + 52, y - 40 + walkBob);
+    ctx.lineTo(x + 26, y - 24 + walkBob);
+    ctx.lineTo(x + 36, y - 4 + walkBob);
+    ctx.moveTo(x - 22, y - 50 + walkBob);
+    ctx.lineTo(x - 10, y - 34 + walkBob);
+    ctx.moveTo(x + 22, y - 50 + walkBob);
+    ctx.lineTo(x + 10, y - 34 + walkBob);
+    ctx.stroke();
+
+    // Sunken Iron Furnace Chest Grate over swirling white-hot molten core
+    const fcx = x;
+    const fcy = y - 20 + walkBob;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(fcx, fcy - 24);
+    ctx.lineTo(fcx + 24, fcy - 12);
+    ctx.lineTo(fcx + 18, fcy + 16);
+    ctx.lineTo(fcx, fcy + 24);
+    ctx.lineTo(fcx - 18, fcy + 16);
+    ctx.lineTo(fcx - 24, fcy - 12);
+    ctx.closePath();
+    const coreGrad = ctx.createRadialGradient(fcx, fcy, 2, fcx, fcy, 26);
+    coreGrad.addColorStop(0, coreHot);
+    coreGrad.addColorStop(0.45, lavaColor);
+    coreGrad.addColorStop(1, '#450a0a');
+    ctx.fillStyle = coreGrad;
+    ctx.fill();
+    ctx.clip();
+    // Iron cage bars crossing the furnace core
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 4.2;
+    for (const bx of [-10, 0, 10]) {
+      ctx.beginPath();
+      ctx.moveTo(fcx + bx, fcy - 26);
+      ctx.lineTo(fcx + bx, fcy + 26);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(fcx - 26, fcy);
+    ctx.lineTo(fcx + 26, fcy);
+    ctx.stroke();
+    ctx.restore();
+    // Heavy outer furnace rim
+    ctx.strokeStyle = armorHi;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(fcx, fcy - 24);
+    ctx.lineTo(fcx + 24, fcy - 12);
+    ctx.lineTo(fcx + 18, fcy + 16);
+    ctx.lineTo(fcx, fcy + 24);
+    ctx.lineTo(fcx - 18, fcy + 16);
+    ctx.lineTo(fcx - 24, fcy - 12);
+    ctx.closePath();
+    ctx.stroke();
+
+    // 6. Angular Spiked Siege Pauldrons & Battering-Ram Hammer Gauntlets
+    for (const side of [-1, 1] as const) {
+      const armSwing =
+        this.golemSlamPhase === 'charging'
+          ? -14 - stompCharge * 10
+          : isDazed
+          ? 14
+          : Math.sin(t * 2.4 + side * 1.45) * 9;
+      const px = x + side * 72;
+      const py = y - 40 + walkBob;
+
+      // Multi-faceted flanged shoulder pauldron
+      ctx.fillStyle = armorMid;
+      ctx.strokeStyle = '#05070b';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(px - side * 18, py - 24);
+      ctx.lineTo(px + side * 24, py - 18);
+      ctx.lineTo(px + side * 34, py + 6);
+      ctx.lineTo(px + side * 14, py + 24);
+      ctx.lineTo(px - side * 18, py + 12);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Secondary armor rim & metallic rivets
+      ctx.strokeStyle = armorHi;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(px - side * 10, py - 16);
+      ctx.lineTo(px + side * 18, py - 10);
+      ctx.lineTo(px + side * 22, py + 8);
+      ctx.stroke();
+
+      // Twin brutal forged shoulder spikes
+      ctx.fillStyle = armorHi;
+      ctx.strokeStyle = '#05070b';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(px + side * 6, py - 20);
+      ctx.lineTo(px + side * 34, py - 54);
+      ctx.lineTo(px + side * 22, py - 12);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(px + side * 18, py - 8);
+      ctx.lineTo(px + side * 44, py - 20);
+      ctx.lineTo(px + side * 28, py + 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Massive articulated forearm & iron battering-ram fist
+      const fx = x + side * 69;
+      const fy = y - 10 + walkBob + armSwing;
+      ctx.fillStyle = armorDark;
+      ctx.beginPath();
+      ctx.moveTo(fx - 17, fy);
+      ctx.lineTo(fx + 17, fy);
+      ctx.lineTo(fx + 22, fy + 44);
+      ctx.lineTo(fx + 14, fy + 56);
+      ctx.lineTo(fx - 14, fy + 56);
+      ctx.lineTo(fx - 22, fy + 44);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Beveled iron fist plates & glowing molten knuckle vents
+      ctx.fillStyle = armorHi;
+      ctx.fillRect(fx - 18, fy + 34, 36, 9);
+      ctx.strokeRect(fx - 18, fy + 34, 36, 9);
+      ctx.fillStyle = lavaColor;
+      for (const kx of [-11, -3, 5, 13]) {
+        ctx.fillRect(fx + kx - 2, fy + 45, 4, 8);
+      }
+    }
+
+    // 7. Towering Horned Executioner Greathelm & Recessed Furnace Eyes
+    const hx = x;
+    const hy = y - 78 + walkBob;
+    ctx.fillStyle = armorDark;
+    ctx.strokeStyle = '#05070b';
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(hx - 28, hy - 14);
+    ctx.lineTo(hx, hy - 26);
+    ctx.lineTo(hx + 28, hy - 14);
+    ctx.lineTo(hx + 24, hy + 20);
+    ctx.lineTo(hx, hy + 28);
+    ctx.lineTo(hx - 24, hy + 20);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Central steel brow crest ridge
+    ctx.fillStyle = armorHi;
+    ctx.beginPath();
+    ctx.moveTo(hx - 5, hy - 24);
+    ctx.lineTo(hx + 5, hy - 24);
+    ctx.lineTo(hx + 3, hy + 18);
+    ctx.lineTo(hx - 3, hy + 18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Curved blackened iron dread horns with heated amber tips
+    for (const side of [-1, 1] as const) {
+      ctx.fillStyle = hit ? '#ffffff' : '#334155';
+      ctx.beginPath();
+      ctx.moveTo(hx + side * 20, hy - 18);
+      ctx.quadraticCurveTo(hx + side * 46, hy - 32, hx + side * 42, hy - 60);
+      ctx.quadraticCurveTo(hx + side * 32, hy - 36, hx + side * 10, hy - 22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = lavaColor;
+      ctx.beginPath();
+      ctx.arc(hx + side * 42, hy - 58, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Iron jaw grille slits glowing from inside
+    ctx.fillStyle = '#05070b';
+    ctx.fillRect(hx - 15, hy + 6, 30, 12);
+    ctx.fillStyle = lavaColor;
+    for (const gx of [-10, -4, 2, 8]) {
+      ctx.fillRect(hx + gx, hy + 8, 3, 8);
+    }
+
+    // Menacing glowing narrow furnace predator eyes recessed inside the helm
+    ctx.fillStyle = isDazed ? '#fef9c3' : stompCharge > 0.5 ? '#ffffff' : '#ff6b1a';
+    for (const side of [-1, 1] as const) {
+      ctx.beginPath();
+      ctx.moveTo(hx + side * 22, hy - 6);
+      ctx.lineTo(hx + side * 6, hy + 1);
+      ctx.lineTo(hx + side * 18, hy + 4);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 8. Proper Multi-Layered Glowing Iron-Ward Runic Dome Shield (powered by living Guard minions!)
+    if (shielded) {
+      const srX = 92;
+      const srY = 86;
+      const cy = y - 22 + walkBob;
+      const sPulse = 0.88 + Math.sin(t * 5.2) * 0.12;
+
+      // Soft outer molten-gold aura halo
+      const haloGrad = ctx.createRadialGradient(x, cy, srY * 0.55, x, cy, srX * 1.32);
+      haloGrad.addColorStop(0, 'rgba(251, 191, 36, 0.05)');
+      haloGrad.addColorStop(0.65, `rgba(245, 158, 11, ${0.24 * sPulse})`);
+      haloGrad.addColorStop(0.86, `rgba(254, 249, 195, ${0.44 * sPulse})`);
+      haloGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = haloGrad;
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX * 1.32, srY * 1.32, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Clipped shimmering hexagonal forged-ward dome shell
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX, srY, 0, 0, Math.PI * 2);
+      ctx.clip();
+
+      const innerGrad = ctx.createRadialGradient(x, cy - 22, 10, x, cy, srX);
+      innerGrad.addColorStop(0, 'rgba(254, 249, 195, 0.08)');
+      innerGrad.addColorStop(0.75, 'rgba(245, 158, 11, 0.18)');
+      innerGrad.addColorStop(1, `rgba(253, 224, 71, ${0.46 * sPulse})`);
+      ctx.fillStyle = innerGrad;
+      ctx.fillRect(x - srX - 4, cy - srY - 4, srX * 2 + 8, srY * 2 + 8);
+
+      // Batched drifting golden hex barrier lattice (single stroke pass for high FPS)
+      ctx.strokeStyle = `rgba(253, 224, 71, ${0.36 * sPulse})`;
+      ctx.lineWidth = 1.15;
+      const hr = 16;
+      const hxStep = hr * 1.5;
+      const hyStep = hr * Math.sqrt(3);
+      const driftX = (t * 12) % hxStep;
+      ctx.beginPath();
+      for (let col = -4; col <= 4; col++) {
+        for (let row = -3; row <= 3; row++) {
+          const cxh = x + col * hxStep + driftX - hxStep * 0.5;
+          const cyh = cy + row * hyStep + (col % 2 === 0 ? 0 : hyStep * 0.5);
+          const dxn = (cxh - x) / (srX + hr);
+          const dyn = (cyh - cy) / (srY + hr);
+          if (dxn * dxn + dyn * dyn > 1.05) continue;
+          ctx.moveTo(cxh + hr, cyh);
+          for (let v = 1; v < 6; v++) {
+            const va = (v * Math.PI) / 3;
+            ctx.lineTo(cxh + Math.cos(va) * hr, cyh + Math.sin(va) * hr);
+          }
+          ctx.closePath();
+        }
+      }
+      ctx.stroke();
+
+      // Sweeping diagonal golden sheen band
+      const sheenX = x - srX - 42 + ((t * 88) % (srX * 2 + 124));
+      const sheenGrad = ctx.createLinearGradient(sheenX - 24, cy - srY, sheenX + 24, cy + srY);
+      sheenGrad.addColorStop(0, 'rgba(255,255,255,0)');
+      sheenGrad.addColorStop(0.5, 'rgba(254, 249, 195, 0.36)');
+      sheenGrad.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = sheenGrad;
+      ctx.fillRect(sheenX - 30, cy - srY, 60, srY * 2);
+      ctx.restore();
+
+      // Glowing crisp double rim + rotating dashed forge-rune ring
+      ctx.strokeStyle = `rgba(251, 191, 36, ${0.32 * sPulse})`;
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX, srY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = `rgba(254, 249, 195, ${0.92 * sPulse})`;
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX, srY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(245, 158, 11, ${0.78 * sPulse})`;
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([14, 9]);
+      ctx.lineDashOffset = -t * 34;
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX + 6, srY + 6, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 3 Orbiting Golden Bastion Shield Sigils
+      for (let i = 0; i < 3; i++) {
+        const oa = t * 1.25 + (i * Math.PI * 2) / 3;
+        const ox = x + Math.cos(oa) * (srX + 9);
+        const oy = cy + Math.sin(oa) * (srY + 8);
+        ctx.fillStyle = '#fef3c7';
+        ctx.strokeStyle = '#d97706';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(ox - 5, oy - 7);
+        ctx.lineTo(ox + 5, oy - 7);
+        ctx.lineTo(ox + 6, oy + 1);
+        ctx.lineTo(ox, oy + 8);
+        ctx.lineTo(ox - 6, oy + 1);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+    ctx.save();
+    if (isDazed) {
+      // Orbiting shattered molten armor shards instead of cartoon stars
+      for (let i = 0; i < 6; i++) {
+        const sa = t * 4.2 + (i * Math.PI * 2) / 6;
+        const sxp = x + Math.cos(sa) * 84;
+        const syp = y - 140 + Math.sin(sa) * 18;
+        ctx.fillStyle = i % 2 === 0 ? '#fef08a' : '#f97316';
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(sxp, syp - 7);
+        ctx.lineTo(sxp + 5, syp + 2);
+        ctx.lineTo(sxp - 4, syp + 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
       this.drawOutlinedText(
         ctx,
-        '▲ ARENA ENTRANCE ▲',
+        `ARMOR SHATTERED! ${this.getWorldBossCritLabel()} CRIT!`,
+        x,
+        y - 168,
+        '#facc15',
+        'bold 13px ui-monospace, monospace'
+      );
+    } else if (this.golemSlamPhase === 'charging') {
+      this.drawOutlinedText(
+        ctx,
+        'COLOSSAL STOMP — RUN TO EDGE!',
+        x,
+        y - 168,
+        '#fef08a',
+        'bold 13px ui-monospace, monospace'
+      );
+    } else if (shielded) {
+      this.drawOutlinedText(
+        ctx,
+        `BASTION SHIELD — SLAY ${minions.length} GUARD${minions.length === 1 ? '' : 'S'}`,
+        x,
+        y - 168,
+        '#fde68a',
+        'bold 13px ui-monospace, monospace'
+      );
+    }
+    ctx.restore();
+  }
+
+  private renderWorldBossSpider(
+    ctx: CanvasRenderingContext2D,
+    e: EnemyEntity,
+    shakeX: number,
+    shakeY: number
+  ) {
+    const sc = this.worldToScreen(e.x, e.y);
+    const x = sc.x + shakeX;
+    const y = sc.y + shakeY;
+    const isDazed = this.worldBossPhaseState === 'DAZED';
+    const isShielded = this.worldBossPhaseState === 'SHIELDED';
+    const hit = e.hitFlashTimer > 0;
+    const t = this.animTime;
+    const bob = isDazed ? 5 : Math.sin(t * 3.8) * 3.5;
+    const jawOpen = isDazed ? 0.2 : Math.sin(t * 5.2) * 0.5 + 0.5;
+    const enraged = this.worldBossEnraged || e.hp / e.maxHp < 0.4;
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1.48, 1.48);
+    ctx.translate(-x, -y);
+
+    // 1. Creeping Abyssal Shadow & Faint Floor Webbing
+    const shadowGrad = ctx.createRadialGradient(x, y + 26, 12, x, y + 26, 112);
+    shadowGrad.addColorStop(0, 'rgba(2, 1, 8, 0.72)');
+    shadowGrad.addColorStop(0.55, 'rgba(18, 4, 14, 0.42)');
+    shadowGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = shadowGrad;
+    ctx.beginPath();
+    ctx.ellipse(x, y + 26, 114, 48, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = enraged ? 'rgba(185, 28, 28, 0.35)' : 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1.1;
+    for (let s = 0; s < 8; s++) {
+      const sa = (s * Math.PI) / 4 + Math.sin(t * 0.4) * 0.04;
+      ctx.beginPath();
+      ctx.moveTo(x + Math.cos(sa) * 32, y + 20 + Math.sin(sa) * 14);
+      ctx.lineTo(x + Math.cos(sa) * 104, y + 20 + Math.sin(sa) * 40);
+      ctx.stroke();
+    }
+
+    // 2. Back Spinneret Spikes behind abdomen
+    for (const side of [-1, 1]) {
+      ctx.fillStyle = hit ? '#ffffff' : '#18101c';
+      ctx.strokeStyle = '#050308';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(x + side * 10, y - 70 + bob);
+      ctx.lineTo(x + side * 24, y - 94 + bob);
+      ctx.lineTo(x + side * 4, y - 76 + bob);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 3. 8 Razor-Edged Multi-Jointed Chitin Legs (Rear pair first, front scythes sweeping forward)
+    const legSpecs: Array<{
+      rx: number;
+      ry: number;
+      kx: number;
+      ky: number;
+      mx: number;
+      my: number;
+      fx: number;
+      fy: number;
+      thick: number;
+    }> = [
+      // Rear climbing legs
+      { rx: 16, ry: -24, kx: 56, ky: -64, mx: 88, my: -44, fx: 98, fy: 10, thick: 8.5 },
+      // Mid-rear wide anchor legs
+      { rx: 22, ry: -10, kx: 68, ky: -48, mx: 104, my: -14, fx: 118, fy: 28, thick: 9.5 },
+      // Mid-front curved stabbing legs
+      { rx: 24, ry: 2, kx: 66, ky: -22, mx: 98, my: 16, fx: 106, fy: 54, thick: 10.5 },
+      // Front massive scythe legs framing the head
+      { rx: 20, ry: 12, kx: 50, ky: 0, mx: 74, my: 34, fx: 58, fy: 74, thick: 11.5 },
+    ];
+
+    ctx.lineCap = 'butt';
+    ctx.lineJoin = 'miter';
+    for (const side of [-1, 1]) {
+      for (let l = 0; l < legSpecs.length; l++) {
+        const sp = legSpecs[l];
+        const phase = t * (enraged ? 9.5 : 7.0) + l * 1.55 + (side > 0 ? Math.PI : 0);
+        const stride = isDazed ? 0 : Math.sin(phase) * (l === 3 ? 6 : 10);
+        const lift = isDazed ? 0 : Math.max(0, Math.cos(phase)) * 6;
+
+        const rx = x + side * sp.rx;
+        const ry = y + sp.ry + bob;
+        const kx = x + side * sp.kx;
+        const ky = y + sp.ky - lift * 0.6 + stride * 0.35 + bob;
+        const mx = x + side * sp.mx;
+        const my = y + sp.my - lift * 0.3 + stride * 0.7 + bob;
+        const fx = x + side * sp.fx;
+        const fy = y + sp.fy + stride;
+
+        // Thick pitch-black armored outer silhouette
+        ctx.strokeStyle = '#040207';
+        ctx.lineWidth = sp.thick + 4;
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(kx, ky);
+        ctx.lineTo(mx, my);
+        ctx.lineTo(fx, fy);
+        ctx.stroke();
+
+        // Chitin core plate
+        ctx.strokeStyle = hit ? '#f1f5f9' : l % 2 === 0 ? '#1b1122' : '#110b16';
+        ctx.lineWidth = sp.thick;
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(kx, ky);
+        ctx.lineTo(mx, my);
+        ctx.lineTo(fx, fy);
+        ctx.stroke();
+
+        // Sharp crimson-bone dorsal highlight ridge along leg armor
+        ctx.strokeStyle = hit ? '#ffffff' : enraged ? '#991b1b' : '#581c2b';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(rx, ry - 1.5);
+        ctx.lineTo(kx, ky - 2);
+        ctx.lineTo(mx, my - 1.5);
+        ctx.stroke();
+
+        // Joint spike barbs & bone collar
+        ctx.fillStyle = hit ? '#ffffff' : '#94a3b8';
+        ctx.strokeStyle = '#040207';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(kx - side * 2, ky);
+        ctx.lineTo(kx + side * 8, ky - 15);
+        ctx.lineTo(kx + side * 5, ky + 3);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Blood-crimson joint ring
+        ctx.fillStyle = hit ? '#fecaca' : enraged ? '#ef4444' : '#7f1d1d';
+        ctx.beginPath();
+        ctx.arc(mx, my, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Razor hooked claw tip with subtle venom gleam
+        ctx.fillStyle = hit ? '#ffffff' : '#e2e8f0';
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(fx, fy);
+        ctx.lineTo(fx - side * 7, fy - 11);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#84cc16';
+        ctx.beginPath();
+        ctx.arc(fx, fy, 2.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 4. Pointed Armored Carapace Abdomen (overlapping obsidian plates + bone spines)
+    const abdGrad = ctx.createRadialGradient(x, y - 34 + bob, 8, x, y - 36 + bob, 62);
+    if (hit) {
+      abdGrad.addColorStop(0, '#f8fafc');
+      abdGrad.addColorStop(1, '#cbd5e1');
+    } else {
+      abdGrad.addColorStop(0, enraged ? '#450a18' : '#2a1026');
+      abdGrad.addColorStop(0.55, '#120a18');
+      abdGrad.addColorStop(1, '#040207');
+    }
+    ctx.fillStyle = abdGrad;
+    ctx.strokeStyle = '#040207';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 82 + bob); // sharp rear tail apex
+    ctx.bezierCurveTo(x + 42, y - 70 + bob, x + 56, y - 28 + bob, x + 36, y - 2 + bob);
+    ctx.lineTo(x, y + 6 + bob);
+    ctx.lineTo(x - 36, y - 2 + bob);
+    ctx.bezierCurveTo(x - 56, y - 28 + bob, x - 42, y - 70 + bob, x, y - 82 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Jagged lateral bone-armor ribs across the abdomen
+    for (let r = 0; r < 4; r++) {
+      const ry = y - 62 + r * 14 + bob;
+      const rw = 20 + (r === 1 || r === 2 ? 22 : 12);
+      ctx.strokeStyle = hit ? '#e2e8f0' : '#3b152a';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(x - rw, ry + 5);
+      ctx.quadraticCurveTo(x, ry - 7, x + rw, ry + 5);
+      ctx.stroke();
+      // Outer protruding carapace spines
+      for (const side of [-1, 1]) {
+        ctx.fillStyle = hit ? '#ffffff' : '#64748b';
+        ctx.strokeStyle = '#040207';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(x + side * (rw - 2), ry + 2);
+        ctx.lineTo(x + side * (rw + 13), ry - 7);
+        ctx.lineTo(x + side * (rw - 1), ry + 10);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // Subtle glowing venom/blood fissure veins + carved widow skull-hourglass sigil
+    const veinPulse = 0.65 + Math.sin(t * 6.2) * 0.35;
+    ctx.strokeStyle = isDazed
+      ? 'rgba(250, 204, 21, 0.9)'
+      : `rgba(${enraged ? '239, 68, 68' : '132, 204, 22'}, ${0.55 * veinPulse})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x - 16, y - 54 + bob);
+    ctx.lineTo(x - 28, y - 34 + bob);
+    ctx.lineTo(x - 18, y - 16 + bob);
+    ctx.moveTo(x + 16, y - 54 + bob);
+    ctx.lineTo(x + 28, y - 34 + bob);
+    ctx.lineTo(x + 18, y - 16 + bob);
+    ctx.stroke();
+
+    // Carved crimson-scarlet Widow Sigil (sharp angular hourglass, not goofy bright neon)
+    ctx.fillStyle = isDazed ? '#facc15' : enraged ? '#dc2626' : '#991b1b';
+    ctx.strokeStyle = isDazed ? '#fef08a' : enraged ? '#fca5a5' : '#450a0a';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 56 + bob);
+    ctx.lineTo(x + 13, y - 45 + bob);
+    ctx.lineTo(x + 4, y - 32 + bob);
+    ctx.lineTo(x + 15, y - 14 + bob);
+    ctx.lineTo(x, y - 22 + bob);
+    ctx.lineTo(x - 15, y - 14 + bob);
+    ctx.lineTo(x - 4, y - 32 + bob);
+    ctx.lineTo(x - 13, y - 45 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Tiny razor core gleam inside sigil
+    ctx.fillStyle = isDazed ? '#fef9c3' : '#f87171';
+    ctx.beginPath();
+    ctx.moveTo(x, y - 46 + bob);
+    ctx.lineTo(x + 4, y - 32 + bob);
+    ctx.lineTo(x, y - 24 + bob);
+    ctx.lineTo(x - 4, y - 32 + bob);
+    ctx.closePath();
+    ctx.fill();
+
+    // 5. Angular Spiked Cephalothorax / Skull Brow Plate
+    ctx.fillStyle = hit ? '#f8fafc' : '#0f0a14';
+    ctx.strokeStyle = '#040207';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 14 + bob);
+    ctx.lineTo(x + 28, y - 6 + bob);
+    ctx.lineTo(x + 34, y + 14 + bob);
+    ctx.lineTo(x + 20, y + 26 + bob);
+    ctx.lineTo(x - 20, y + 26 + bob);
+    ctx.lineTo(x - 34, y + 14 + bob);
+    ctx.lineTo(x - 28, y - 6 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Crown of sharp obsidian brow horns
+    for (const [hx, hy, txOff, tyOff] of [
+      [-18, -8, -32, -26],
+      [18, -8, 32, -26],
+      [-7, -12, -11, -30],
+      [7, -12, 11, -30],
+    ]) {
+      ctx.fillStyle = hit ? '#ffffff' : '#334155';
+      ctx.beginPath();
+      ctx.moveTo(x + hx - 4, y + hy + 2 + bob);
+      ctx.lineTo(x + txOff, y + tyOff + bob);
+      ctx.lineTo(x + hx + 4, y + hy + 2 + bob);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 6. Snapping Pedipalps & Wicked Curved Venom-Dripping Chelicerae Fangs
+    for (const side of [-1, 1]) {
+      const spread = jawOpen * 5;
+      // Segmented pedipalps
+      ctx.strokeStyle = '#040207';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(x + side * 22, y + 18 + bob);
+      ctx.lineTo(x + side * (34 + spread * 0.6), y + 32 + bob);
+      ctx.lineTo(x + side * (26 + spread * 0.4), y + 48 + bob);
+      ctx.stroke();
+      ctx.strokeStyle = hit ? '#ffffff' : '#271a30';
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+
+      // Massive serrated curved fangs
+      ctx.fillStyle = hit ? '#ffffff' : '#e2e8f0';
+      ctx.strokeStyle = '#040207';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(x + side * (8 + spread * 0.3), y + 22 + bob);
+      ctx.quadraticCurveTo(
+        x + side * (22 + spread),
+        y + 38 + bob,
+        x + side * (11 + spread * 0.6),
+        y + 56 + bob
+      );
+      ctx.quadraticCurveTo(
+        x + side * (6 + spread * 0.3),
+        y + 40 + bob,
+        x + side * (2 + spread * 0.2),
+        y + 24 + bob
+      );
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Animated falling venom droplet from fang tip
+      const drip = (t * 1.4 + (side > 0 ? 0.5 : 0)) % 1;
+      ctx.fillStyle = `rgba(132, 204, 22, ${0.95 - drip * 0.6})`;
+      ctx.beginPath();
+      ctx.arc(x + side * (11 + spread * 0.6), y + 57 + drip * 16 + bob, 2.3 * (1 - drip * 0.4), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 7. Sinister Recessed Cluster of 8 Predator Eyes (piercing crimson slits under brow)
+    const eyeGlow = isDazed ? '#fde047' : '#ef4444';
+    // Two main angry slanted hunter eyes
+    for (const side of [-1, 1]) {
+      ctx.fillStyle = eyeGlow;
+      ctx.beginPath();
+      ctx.moveTo(x + side * 4, y + 10 + bob);
+      ctx.lineTo(x + side * 15, y + 5 + bob);
+      ctx.lineTo(x + side * 13, y + 12 + bob);
+      ctx.lineTo(x + side * 5, y + 13 + bob);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff1f2';
+      ctx.fillRect(x + side * 8 - 1, y + 8 + bob, 2.2, 2.2);
+    }
+    // 6 smaller flanking arachnid eyes
+    ctx.fillStyle = eyeGlow;
+    ctx.beginPath();
+    for (const [ex, ey, er] of [
+      [-19, 10, 2.4],
+      [19, 10, 2.4],
+      [-23, 14, 1.8],
+      [23, 14, 1.8],
+      [-8, 16, 1.9],
+      [8, 16, 1.9],
+    ]) {
+      ctx.moveTo(x + ex + er, y + ey + bob);
+      ctx.arc(x + ex, y + ey + bob, er, 0, Math.PI * 2);
+    }
+    ctx.fill();
+
+    // 8. Proper Multi-Layered Glowing Hexagonal Silk-Ward Shield Barrier!
+    if (isShielded) {
+      const srX = 86;
+      const srY = 74;
+      const cy = y - 10 + bob;
+      const sPulse = 0.88 + Math.sin(t * 5.4) * 0.12;
+
+      // Soft outer glowing aura halo
+      const haloGrad = ctx.createRadialGradient(x, cy, srY * 0.55, x, cy, srX * 1.32);
+      haloGrad.addColorStop(0, 'rgba(52, 211, 153, 0.04)');
+      haloGrad.addColorStop(0.65, `rgba(110, 231, 183, ${0.22 * sPulse})`);
+      haloGrad.addColorStop(0.86, `rgba(236, 253, 245, ${0.42 * sPulse})`);
+      haloGrad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+      ctx.fillStyle = haloGrad;
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX * 1.32, srY * 1.32, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Clipped glowing hexagonal energy-web dome lattice
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX, srY, 0, 0, Math.PI * 2);
+      ctx.clip();
+
+      const innerGrad = ctx.createRadialGradient(x, cy - 18, 10, x, cy, srX);
+      innerGrad.addColorStop(0, 'rgba(209, 250, 229, 0.08)');
+      innerGrad.addColorStop(0.75, 'rgba(16, 185, 129, 0.16)');
+      innerGrad.addColorStop(1, `rgba(167, 243, 208, ${0.48 * sPulse})`);
+      ctx.fillStyle = innerGrad;
+      ctx.fillRect(x - srX - 4, cy - srY - 4, srX * 2 + 8, srY * 2 + 8);
+
+      // Batched shimmering hex honeycomb grid (single stroke pass for high FPS)
+      ctx.strokeStyle = `rgba(167, 243, 208, ${0.38 * sPulse})`;
+      ctx.lineWidth = 1.15;
+      const hr = 15;
+      const hxStep = hr * 1.5;
+      const hyStep = hr * Math.sqrt(3);
+      const driftX = (t * 14) % hxStep;
+      ctx.beginPath();
+      for (let col = -4; col <= 4; col++) {
+        for (let row = -3; row <= 3; row++) {
+          const cxh = x + col * hxStep + driftX - hxStep * 0.5;
+          const cyh = cy + row * hyStep + (col % 2 === 0 ? 0 : hyStep * 0.5);
+          const dxn = (cxh - x) / (srX + hr);
+          const dyn = (cyh - cy) / (srY + hr);
+          if (dxn * dxn + dyn * dyn > 1.05) continue;
+          ctx.moveTo(cxh + hr, cyh);
+          for (let v = 1; v < 6; v++) {
+            const va = (v * Math.PI) / 3;
+            ctx.lineTo(cxh + Math.cos(va) * hr, cyh + Math.sin(va) * hr);
+          }
+          ctx.closePath();
+        }
+      }
+      ctx.stroke();
+
+      // Sweeping diagonal energy sheen band across the dome
+      const sheenX = x - srX - 40 + ((t * 95) % (srX * 2 + 120));
+      const sheenGrad = ctx.createLinearGradient(sheenX - 24, cy - srY, sheenX + 24, cy + srY);
+      sheenGrad.addColorStop(0, 'rgba(255,255,255,0)');
+      sheenGrad.addColorStop(0.5, 'rgba(236, 253, 245, 0.34)');
+      sheenGrad.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = sheenGrad;
+      ctx.fillRect(sheenX - 30, cy - srY, 60, srY * 2);
+      ctx.restore();
+
+      // Bright crisp double energy rim + rotating dashed arcane rune ring
+      ctx.strokeStyle = `rgba(52, 211, 153, ${0.32 * sPulse})`;
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX, srY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = `rgba(236, 253, 245, ${0.9 * sPulse})`;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX, srY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(52, 211, 153, ${0.75 * sPulse})`;
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([12, 8]);
+      ctx.lineDashOffset = -t * 36;
+      ctx.beginPath();
+      ctx.ellipse(x, cy, srX + 6, srY + 6, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 3 Orbiting Silk-Ward Sigil Diamonds linked around the shield perimeter
+      for (let i = 0; i < 3; i++) {
+        const oa = t * 1.45 + (i * Math.PI * 2) / 3;
+        const ox = x + Math.cos(oa) * (srX + 8);
+        const oy = cy + Math.sin(oa) * (srY + 7);
+        ctx.fillStyle = '#ecfdf5';
+        ctx.strokeStyle = '#10b981';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(ox, oy - 7);
+        ctx.lineTo(ox + 6, oy);
+        ctx.lineTo(ox, oy + 7);
+        ctx.lineTo(ox - 6, oy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+    ctx.save();
+    if (isDazed) {
+      for (let i = 0; i < 5; i++) {
+        const sa = t * 4.5 + (i * Math.PI * 2) / 5;
+        this.drawOutlinedText(
+          ctx,
+          '★',
+          x + Math.cos(sa) * 76,
+          y - 134 + Math.sin(sa) * 16,
+          '#fde047',
+          'bold 22px sans-serif'
+        );
+      }
+      this.drawOutlinedText(
+        ctx,
+        `SHIELD BROKEN! ${this.getWorldBossCritLabel()} CRIT!`,
+        x,
+        y - 160,
+        '#facc15',
+        'bold 13px ui-monospace, monospace'
+      );
+    } else if (isShielded) {
+      this.drawOutlinedText(
+        ctx,
+        'SILK WARD ACTIVE — SLAY SPIDERLINGS',
+        x,
+        y - 136,
+        '#6ee7b7',
+        'bold 11px ui-monospace, monospace'
+      );
+    }
+    ctx.restore();
+  }
+
+  private renderTutorialGateBarrier(ctx: CanvasRenderingContext2D, sx: number, sy: number) {
+    const remaining = this.getTutorialGateRemainingCount();
+    if (remaining <= 0) {
+      this.drawOutlinedText(
+        ctx,
+        '▲ SANCTUM OPEN — DEFEAT SHADOWLORD ▲',
+        sx,
+        sy - 14,
+        '#38bdf8',
+        'bold 11px ui-monospace, monospace',
+        'center',
+        3.2
+      );
+      return;
+    }
+    const gw = 96; // 3 tiles wide (x: 61..63)
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 10, 30, 0.92)';
+    ctx.fillRect(sx - gw / 2, sy - 20, gw, 32);
+    ctx.fillStyle = '#7c3aed';
+    for (let bx = -gw / 2 + 8; bx < gw / 2; bx += 14) {
+      ctx.fillRect(sx + bx - 2, sy - 20, 4, 32);
+    }
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(sx - gw / 2, sy - 20, gw, 32);
+    this.drawOutlinedText(
+      ctx,
+      `SANCTUM SEALED · ${remaining} FOES LEFT`,
+      sx,
+      sy - 28,
+      '#fca5a5',
+      'bold 11px ui-monospace, monospace',
+      'center',
+      3.2
+    );
+    ctx.restore();
+  }
+
+  private renderArenaGateBarrier(ctx: CanvasRenderingContext2D, sx: number, sy: number) {
+    if (this.worldBossArenaStage === 'open_rush') {
+      const left = Math.max(0, Math.ceil((this.worldBossArenaLocksAtMs - Date.now()) / 1000));
+      this.drawOutlinedText(
+        ctx,
+        `▲ ARENA OPEN — LOCKS IN ${left}s ▲`,
         sx,
         sy - 18,
         '#38bdf8',
@@ -9461,17 +13996,21 @@ export class GameEngine {
     for (let bx = -gw / 2 + 8; bx < gw / 2; bx += 16) {
       ctx.fillRect(sx + bx - 2, sy - 26, 4, 34);
     }
-    ctx.strokeStyle = '#ef4444';
+    ctx.strokeStyle = this.worldBossArenaStage === 'waiting_to_open' ? '#facc15' : '#ef4444';
     ctx.lineWidth = 2.5;
     ctx.strokeRect(sx - gw / 2, sy - 26, gw, 34);
+    const label =
+      this.worldBossArenaStage === 'waiting_to_open'
+        ? `GATE OPENS IN ${Math.max(0, Math.ceil((this.worldBossArenaOpensAtMs - Date.now()) / 1000))}s`
+        : this.worldBossArenaStage === 'minions' && !this.worldBossDefeated
+        ? `SLAY GUARDS TO OPEN GATE (${this.worldBossBridgeMinionIds.size} LEFT)`
+        : 'ARENA SEALED';
     this.drawOutlinedText(
       ctx,
-      this.worldBossArenaCountdown > 0
-        ? `GATE LOCKED — BOSS IN ${Math.ceil(this.worldBossArenaCountdown)}s`
-        : 'ARENA SEALED',
+      label,
       sx,
       sy - 34,
-      '#fca5a5',
+      this.worldBossArenaStage === 'waiting_to_open' ? '#fde047' : '#fca5a5',
       'bold 11px ui-monospace, monospace',
       'center',
       3.2
@@ -10107,7 +14646,7 @@ export class GameEngine {
       }
       this.drawOutlinedText(
         ctx,
-        'DAZED! 2X CRIT DAMAGE!',
+        `DAZED! ${this.getWorldBossCritLabel()} CRIT DAMAGE!`,
         x,
         y - 142,
         '#facc15',
@@ -10127,18 +14666,18 @@ export class GameEngine {
     let label = '';
     let color = '#e879f9';
 
-    if (this.activeMap.id === 'REALM' && this.realmMap.worldBossGate) {
+    if (this.activeMap.id === 'REALM') {
       const wb = this.computeWorldBossHudState();
-      targetX = this.realmMap.worldBossGate.x;
-      targetY = this.realmMap.worldBossGate.y;
+      if (!wb.gateOpen) return;
+      const activeGate = this.realmMap.worldBossGates?.[this.activeWorldBossId] ?? this.realmMap.worldBossGate;
+      if (!activeGate) return;
+      const meta = this.getWorldBossMeta(this.activeWorldBossId);
+      targetX = activeGate.x;
+      targetY = activeGate.y;
       const meters = Math.max(1, Math.round(Math.hypot(targetX - this.px, targetY - this.py) / TILE_SIZE));
       if (meters <= 4) return;
-      label = wb.gateOpen
-        ? `WORLD BOSS GATE OPEN (${meters}m)`
-        : wb.phase === 'GATE_WAIT'
-        ? `WAIT AT BOSS GATE (${meters}m)`
-        : `WORLD BOSS GATE (${meters}m)`;
-      color = wb.gateOpen ? '#38bdf8' : '#e879f9';
+      label = `${meta.arenaName.toUpperCase()} OPEN (${meters}m)`;
+      color = meta.accentColor;
     } else if (
       this.activeMap.id === 'WORLD_BOSS' &&
       this.worldBossPhaseState === 'SUBMERGED'
@@ -10228,3 +14767,38 @@ export class GameEngine {
     this.drawOutlinedText(ctx, label, lx, Math.max(18, Math.min(h - 12, ly)), color, 'bold 11px ui-monospace, monospace', align, 3.4);
   }
 }
+
+function findNearestWalkableTile(targetMap: GameMap, rawTx: number, rawTy: number): { x: number; y: number } {
+  const size = targetMap.size;
+  const isSafe = (cx: number, cy: number) => {
+    if (cx < 1 || cy < 1 || cx >= size - 1 || cy >= size - 1) return false;
+    const idx = cy * size + cx;
+    if (targetMap.solid[idx] !== 0) return false;
+    const t = targetMap.tiles[idx];
+    if (t === TileKind.WATER || t === TileKind.VOID || t === TileKind.GODLAND_LAVA || t === TileKind.NEXUS_BORDER) return false;
+    return true;
+  };
+
+  const stx = Math.max(1, Math.min(size - 2, Math.floor(rawTx)));
+  const sty = Math.max(1, Math.min(size - 2, Math.floor(rawTy)));
+
+  if (isSafe(stx, sty)) {
+    return { x: (stx + 0.5) * TILE_SIZE, y: (sty + 0.5) * TILE_SIZE };
+  }
+
+  for (let r = 1; r <= 15; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+        const cx = stx + dx;
+        const cy = sty + dy;
+        if (isSafe(cx, cy)) {
+          return { x: (cx + 0.5) * TILE_SIZE, y: (cy + 0.5) * TILE_SIZE };
+        }
+      }
+    }
+  }
+
+  return { x: targetMap.spawnX, y: targetMap.spawnY };
+}
+

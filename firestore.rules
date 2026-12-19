@@ -96,14 +96,31 @@ service cloud.firestore {
       allow delete: if isSignedIn() && (resource.data.sellerId == request.auth.uid || isAdmin());
     }
 
+    function isValidAuctionRefund(data) {
+      return data.keys().hasAll(['id', 'auctionId', 'recipientId', 'amount', 'itemName', 'claimed', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'auctionId', 'recipientId', 'amount', 'itemName', 'claimed', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.auctionId is string && data.auctionId.size() >= 1 && data.auctionId.size() <= 128 &&
+        data.recipientId is string && data.recipientId.size() >= 1 && data.recipientId.size() <= 128 &&
+        data.amount is number && data.amount >= 1 && data.amount <= 100000000 &&
+        data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 64 &&
+        data.claimed is bool &&
+        data.updatedAt == request.time;
+    }
+
     // Auction refunds
     match /auctionRefunds/{refundId} {
       allow get, list: if isSignedIn();
-      allow create: if isSignedIn();
-      allow update: if isSignedIn() && (
-        resource.data.uid == request.auth.uid ||
-        request.resource.data.uid == request.auth.uid ||
-        isAdmin()
+      allow create: if isSignedIn() && isValidId(refundId) && isValidAuctionRefund(request.resource.data);
+      allow update: if isSignedIn() && isValidId(refundId) && isValidAuctionRefund(request.resource.data) && (
+        isAdmin() || (
+          resource.data.recipientId == request.auth.uid &&
+          request.resource.data.recipientId == resource.data.recipientId &&
+          request.resource.data.amount == resource.data.amount &&
+          request.resource.data.auctionId == resource.data.auctionId &&
+          request.resource.data.claimed == true &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimed', 'updatedAt'])
+        )
       );
       allow delete: if false;
     }

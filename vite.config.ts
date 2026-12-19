@@ -1,8 +1,55 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import AdmZip from 'adm-zip';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {build as viteBuild, defineConfig} from 'vite';
+
+function packDistToItchZips(rootDir: string): void {
+  const distDir = path.resolve(rootDir, 'dist');
+  if (!fs.existsSync(distDir)) return;
+  const zip = new AdmZip();
+  zip.addLocalFolder(distDir);
+  const buf = zip.toBuffer();
+  for (const name of ['itch-build.zip', 'realm-of-pixelmancers-itch.zip']) {
+    const target = path.resolve(rootDir, name);
+    const tmp = `${target}.tmp`;
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, target);
+  }
+}
+
+function getLatestSourceMtimeMs(rootDir: string): number {
+  let latest = 0;
+  const checkFile = (p: string) => {
+    try {
+      const st = fs.statSync(p);
+      if (st.mtimeMs > latest) latest = st.mtimeMs;
+    } catch {
+      // ignore missing optional files
+    }
+  };
+  const walkDir = (dir: string) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkDir(full);
+      } else if (entry.isFile()) {
+        checkFile(full);
+      }
+    }
+  };
+  walkDir(path.resolve(rootDir, 'src'));
+  walkDir(path.resolve(rootDir, 'public'));
+  checkFile(path.resolve(rootDir, 'index.html'));
+  checkFile(path.resolve(rootDir, 'package.json'));
+  checkFile(path.resolve(rootDir, 'vite.config.ts'));
+  checkFile(path.resolve(rootDir, 'metadata.json'));
+  return latest;
+}
+
+let activeItchRebuild: Promise<void> | null = null;
 
 export default defineConfig(() => {
   return {
@@ -28,21 +75,62 @@ export default defineConfig(() => {
           }
         },
       },
+      // Automatically regenerate itch-build.zip after every production build.
+      {
+        name: 'build-itch-zip',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          packDistToItchZips(__dirname);
+        },
+      },
       {
         name: 'serve-itch-zip',
         apply: 'serve',
         configureServer(server) {
-          const serveZip = (filename: string) => (_req: unknown, res: any, next: () => void) => {
+          const ensureFreshItchZip = async () => {
             const zipPath = path.resolve(__dirname, 'itch-build.zip');
-            if (!fs.existsSync(zipPath)) {
-              next();
-              return;
+            const zipMtime = fs.existsSync(zipPath) ? fs.statSync(zipPath).mtimeMs : 0;
+            const latestSrcMtime = getLatestSourceMtimeMs(__dirname);
+            if (zipMtime === 0 || latestSrcMtime > zipMtime) {
+              if (!activeItchRebuild) {
+                activeItchRebuild = viteBuild({
+                  configFile: path.resolve(__dirname, 'vite.config.ts'),
+                  logLevel: 'silent',
+                })
+                  .then(() => {
+                    packDistToItchZips(__dirname);
+                  })
+                  .finally(() => {
+                    activeItchRebuild = null;
+                  });
+              }
+              await activeItchRebuild;
             }
-            const stat = fs.statSync(zipPath);
-            res.setHeader('Content-Type', 'application/zip');
-            res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-            res.setHeader('Content-Length', String(stat.size));
-            fs.createReadStream(zipPath).pipe(res);
+          };
+
+          const serveZip = (filename: string) => async (_req: unknown, res: any, next: () => void) => {
+            try {
+              await ensureFreshItchZip();
+              const zipPath = path.resolve(__dirname, 'itch-build.zip');
+              if (!fs.existsSync(zipPath)) {
+                next();
+                return;
+              }
+              const stat = fs.statSync(zipPath);
+              res.setHeader('Content-Type', 'application/zip');
+              res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+              res.setHeader('Content-Length', String(stat.size));
+              res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+              res.setHeader('Pragma', 'no-cache');
+              fs.createReadStream(zipPath).pipe(res);
+            } catch (err) {
+              console.error('Failed to prepare fresh itch-build.zip:', err);
+              res.statusCode = 500;
+              res.end('Failed to build itch-build.zip');
+            }
           };
           server.middlewares.use('/itch-build.zip', serveZip('itch-build.zip'));
           server.middlewares.use('/realm-of-pixelmancers-itch.zip', serveZip('realm-of-pixelmancers-itch.zip'));
@@ -94,8 +182,8 @@ export default defineConfig(() => {
                   if (btn) {
                     btn.addEventListener('click', function () {
                       btn.disabled = true;
-                      btn.textContent = 'Preparing zip...';
-                      fetch('./itch-build.zip', { credentials: 'same-origin' })
+                      btn.textContent = 'Building latest zip...';
+                      fetch('./itch-build.zip?t=' + Date.now(), { credentials: 'same-origin', cache: 'no-store' })
                         .then(function (r) {
                           if (!r.ok) throw new Error('HTTP ' + r.status);
                           return r.blob();
@@ -130,7 +218,18 @@ export default defineConfig(() => {
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
-      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'peerjs',
+      ],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],

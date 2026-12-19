@@ -98,6 +98,86 @@ function parseWorldSyncEvent(raw: unknown): WorldSyncEvent | null {
       projectiles: cleanProjectiles,
     };
   }
+  if (
+    obj.type === 'world_boss_sync' &&
+    typeof obj.action === 'string' &&
+    [
+      'arena_lock',
+      'boss_spawn',
+      'boss_defeated',
+      'boss_damage',
+      'minion_damage',
+      'mini_kill',
+      'minion_wave',
+      'phase_change',
+      'rotate_boss',
+      'reset',
+    ].includes(obj.action)
+  ) {
+    const validBossId =
+      obj.bossId === 'kraken' || obj.bossId === 'iron_golem' || obj.bossId === 'giant_spider'
+        ? obj.bossId
+        : undefined;
+    return {
+      kind: 'world_event',
+      type: 'world_boss_sync',
+      action: obj.action as Extract<WorldSyncEvent, { type: 'world_boss_sync' }>['action'],
+      uid: typeof obj.uid === 'string' ? obj.uid.slice(0, 64) : undefined,
+      bossId: validBossId,
+      cycleKey: typeof obj.cycleKey === 'string' ? obj.cycleKey.slice(0, 64) : undefined,
+      damage: typeof obj.damage === 'number' && Number.isFinite(obj.damage) ? obj.damage : undefined,
+      bossHp: typeof obj.bossHp === 'number' && Number.isFinite(obj.bossHp) ? obj.bossHp : undefined,
+      bossMaxHp:
+        typeof obj.bossMaxHp === 'number' && Number.isFinite(obj.bossMaxHp) ? obj.bossMaxHp : undefined,
+      enemyId: typeof obj.enemyId === 'number' && Number.isFinite(obj.enemyId) ? obj.enemyId : undefined,
+      enemyHp: typeof obj.enemyHp === 'number' && Number.isFinite(obj.enemyHp) ? obj.enemyHp : undefined,
+      minionIds: Array.isArray(obj.minionIds)
+        ? obj.minionIds.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)).slice(0, 16)
+        : undefined,
+      bossPhase: typeof obj.bossPhase === 'string' ? obj.bossPhase.slice(0, 32) : undefined,
+      arenaCountdownSec:
+        typeof obj.arenaCountdownSec === 'number' && Number.isFinite(obj.arenaCountdownSec)
+          ? obj.arenaCountdownSec
+          : undefined,
+      arenaPlayerCount:
+        typeof obj.arenaPlayerCount === 'number' && Number.isFinite(obj.arenaPlayerCount)
+          ? Math.max(1, Math.min(40, Math.round(obj.arenaPlayerCount)))
+          : undefined,
+    };
+  }
+  if (
+    obj.type === 'instance_sync' &&
+    typeof obj.mapId === 'string' &&
+    typeof obj.action === 'string' &&
+    ['open', 'enemy_damage', 'enemy_kill', 'boss_defeated', 'chest_opened', 'reset'].includes(obj.action)
+  ) {
+    const rawPortal = obj.exitPortal;
+    const exitPortal =
+      rawPortal &&
+      typeof rawPortal === 'object' &&
+      typeof (rawPortal as Record<string, unknown>).x === 'number' &&
+      typeof (rawPortal as Record<string, unknown>).y === 'number'
+        ? {
+            x: (rawPortal as Record<string, number>).x,
+            y: (rawPortal as Record<string, number>).y,
+          }
+        : rawPortal === null
+        ? null
+        : undefined;
+    return {
+      kind: 'world_event',
+      type: 'instance_sync',
+      mapId: obj.mapId as MapId,
+      action: obj.action as Extract<WorldSyncEvent, { type: 'instance_sync' }>['action'],
+      uid: typeof obj.uid === 'string' ? obj.uid.slice(0, 64) : undefined,
+      instanceId: typeof obj.instanceId === 'string' ? obj.instanceId.slice(0, 64) : undefined,
+      seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed : undefined,
+      enemyId: typeof obj.enemyId === 'number' && Number.isFinite(obj.enemyId) ? obj.enemyId : undefined,
+      hp: typeof obj.hp === 'number' && Number.isFinite(obj.hp) ? obj.hp : undefined,
+      maxHp: typeof obj.maxHp === 'number' && Number.isFinite(obj.maxHp) ? obj.maxHp : undefined,
+      exitPortal,
+    };
+  }
   return null;
 }
 

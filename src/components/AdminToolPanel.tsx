@@ -11,6 +11,7 @@ import {
   Shield,
   Sparkles,
   Star,
+  UserX,
   X,
 } from 'lucide-react';
 import {
@@ -31,6 +32,7 @@ import {
   MapId,
   RemotePlayerVitals,
   RoomPlayerEntry,
+  WorldBossId,
 } from '../game/types';
 
 type AdminTab = 'items' | 'teleport' | 'gold';
@@ -59,6 +61,10 @@ interface AdminToolPanelProps {
     fortressIndex?: number;
   }) => void;
   onTeleportToPlayer: (target: { uid: string; username: string }) => void;
+  onResetPlayerAccount?: (
+    target: { uid: string; username: string },
+    options: { wipeProfile: boolean }
+  ) => Promise<void> | void;
   onAdjustGold: (delta: number) => Promise<void>;
   onAddFame: (amount: number) => void;
   onSetHousingTier?: (tier: number) => Promise<void>;
@@ -67,9 +73,11 @@ interface AdminToolPanelProps {
   onLevelUp: (levels: number) => void;
   onResetLevel: () => void;
   onResetProfessions: () => Promise<void> | void;
-  onWarpToBeachGate?: () => void;
+  onWarpToBeachGate?: (bossId?: WorldBossId) => void;
   onWorldBossAction?: (mode: 'AUTO' | 'GATE_WAIT' | 'BRIDGE_OPEN' | 'ARENA_COUNTDOWN') => void;
+  onForceWorldBoss?: (bossId: WorldBossId | 'RANDOM') => void;
   onInstantHatchEggs?: () => Promise<void> | void;
+  onEquipGodGear?: () => void;
 }
 
 const ALL_ITEMS_SORTED: ItemDefinition[] = Object.values(ITEMS).sort(
@@ -173,6 +181,7 @@ const AdminToolPanelInner: React.FC<AdminToolPanelProps> = ({
   onSpawnBag,
   onTeleport,
   onTeleportToPlayer,
+  onResetPlayerAccount,
   onAdjustGold,
   onAddFame,
   onSetHousingTier,
@@ -183,7 +192,9 @@ const AdminToolPanelInner: React.FC<AdminToolPanelProps> = ({
   onResetProfessions,
   onWarpToBeachGate,
   onWorldBossAction,
+  onForceWorldBoss,
   onInstantHatchEggs,
+  onEquipGodGear,
 }) => {
   const sprites = useMemo(() => getSpriteBank(), []);
   const [tab, setTab] = useState<AdminTab>('items');
@@ -196,6 +207,9 @@ const AdminToolPanelInner: React.FC<AdminToolPanelProps> = ({
   const [stagedBagItems, setStagedBagItems] = useState<ItemDefinition[]>([]);
 
   const [selectedPlayerUid, setSelectedPlayerUid] = useState<string>('');
+  const [confirmResetUid, setConfirmResetUid] = useState<string>('');
+  const [resetWipeProfile, setResetWipeProfile] = useState<boolean>(true);
+  const [busyResetAccount, setBusyResetAccount] = useState<boolean>(false);
   const [selectedEggId, setSelectedEggId] = useState<string>(PET_LIST[0]?.eggItemId ?? 'pet_egg_t1');
   const [busyHatch, setBusyHatch] = useState(false);
   const [busyHouse, setBusyHouse] = useState(false);
@@ -435,6 +449,16 @@ const AdminToolPanelInner: React.FC<AdminToolPanelProps> = ({
       <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5">
         {tab === 'items' && (
           <>
+            {onEquipGodGear && (
+              <button
+                type="button"
+                onClick={onEquipGodGear}
+                className="w-full py-2 px-2.5 text-xs font-mono font-bold bg-gradient-to-r from-amber-600/90 via-yellow-500/90 to-amber-600/90 hover:from-amber-500 hover:via-yellow-400 hover:to-amber-500 border border-yellow-200 text-slate-950 flex items-center justify-center gap-1.5 shadow cursor-pointer"
+              >
+                <Crown className="w-3.5 h-3.5" />
+                Quick Equip God Gear (Current Class)
+              </button>
+            )}
             {/* One-Click Preset Bag Spawners */}
             <div className="grid grid-cols-3 gap-1.5">
               <button
@@ -708,6 +732,77 @@ const AdminToolPanelInner: React.FC<AdminToolPanelProps> = ({
               </div>
             </div>
 
+            {onResetPlayerAccount && (
+              <div className="bg-[#140a0e] border border-red-500/45 p-2 space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-red-300">
+                  <span className="flex items-center gap-1.5">
+                    <UserX className="w-3.5 h-3.5 text-red-400" />
+                    Reset Player Account (Live Kick)
+                  </span>
+                  <span className="text-[10px] font-mono text-red-300/75">
+                    Kicks to Char Select
+                  </span>
+                </div>
+                <label className="flex items-start gap-2 text-[10.5px] font-mono text-slate-300 cursor-pointer select-none leading-snug">
+                  <input
+                    type="checkbox"
+                    checked={resetWipeProfile}
+                    onChange={(e) => setResetWipeProfile(e.target.checked)}
+                    className="accent-red-500 mt-0.5 shrink-0"
+                  />
+                  <span>
+                    Full wipe: housing, vault, bank, gold, pets, keys, materials &amp; relock all professions (keeps login)
+                  </span>
+                </label>
+                <div className="flex items-center gap-1.5">
+                  {confirmResetUid && confirmResetUid === activeTargetUid ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busyResetAccount}
+                        onClick={async () => {
+                          const target = onlineTargets.find((t) => t.uid === activeTargetUid);
+                          if (!target) return;
+                          setBusyResetAccount(true);
+                          try {
+                            await onResetPlayerAccount(
+                              { uid: target.uid, username: target.username },
+                              { wipeProfile: resetWipeProfile }
+                            );
+                          } finally {
+                            setBusyResetAccount(false);
+                            setConfirmResetUid('');
+                          }
+                        }}
+                        className="flex-1 px-2.5 py-1.5 text-xs font-bold bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white cursor-pointer"
+                      >
+                        {busyResetAccount ? 'Resetting...' : 'Confirm Live Reset'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyResetAccount}
+                        onClick={() => setConfirmResetUid('')}
+                        className="px-2.5 py-1.5 text-xs bg-[#191e2e] hover:bg-[#232a40] border border-[#2e364f] text-slate-300 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!activeTargetUid || busyResetAccount}
+                      onClick={() => setConfirmResetUid(activeTargetUid)}
+                      className="w-full px-3 py-1.5 text-xs font-bold bg-red-900/75 hover:bg-red-700 border border-red-500/60 disabled:bg-[#1a2030] disabled:border-[#2a3044] disabled:text-slate-500 text-red-100 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      {activeTargetUid
+                        ? `Reset ${onlineTargets.find((t) => t.uid === activeTargetUid)?.username ?? 'Player'}`
+                        : 'Select an Online Player Above'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div>
               <div className="text-[11px] font-semibold text-slate-300 mb-1.5">Rooms & Hub</div>
               <div className="grid grid-cols-3 gap-1.5">
@@ -783,54 +878,100 @@ const AdminToolPanelInner: React.FC<AdminToolPanelProps> = ({
               </div>
             </div>
 
-            {(onWarpToBeachGate || onWorldBossAction) && (
+            {(onWarpToBeachGate || onWorldBossAction || onForceWorldBoss) && (
               <div className="bg-[#120d1d] border border-fuchsia-500/50 p-2 space-y-1.5">
                 <div className="text-[11px] font-semibold text-fuchsia-300">
-                  World Boss · Abyssal Kraken (Testing)
+                  World Bosses · Rotating Hourly (Testing)
                 </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {onWarpToBeachGate && (
+                {onWarpToBeachGate && (
+                  <div className="grid grid-cols-3 gap-1">
                     <button
                       type="button"
-                      onClick={onWarpToBeachGate}
-                      className="px-2 py-1.5 text-[11px] font-semibold bg-fuchsia-950/60 hover:bg-fuchsia-900/70 border border-fuchsia-500/60 text-fuchsia-100 cursor-pointer"
+                      onClick={() => onWarpToBeachGate('kraken')}
+                      className="px-1.5 py-1.5 text-[10px] font-semibold bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-500/60 text-cyan-100 cursor-pointer"
                     >
-                      Beach Gate
+                      Kraken Gate
                     </button>
-                  )}
-                  {onWorldBossAction && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => onWorldBossAction('GATE_WAIT')}
-                        className="px-2 py-1.5 text-[11px] font-semibold bg-amber-950/60 hover:bg-amber-900/70 border border-amber-500/60 text-amber-200 cursor-pointer"
-                      >
-                        Start 5m Wait
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onWorldBossAction('BRIDGE_OPEN')}
-                        className="px-2 py-1.5 text-[11px] font-semibold bg-sky-950/60 hover:bg-sky-900/70 border border-sky-500/60 text-sky-200 cursor-pointer"
-                      >
-                        Open Gate Now
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onWorldBossAction('ARENA_COUNTDOWN')}
-                        className="px-2 py-1.5 text-[11px] font-semibold bg-rose-950/60 hover:bg-rose-900/70 border border-rose-500/60 text-rose-200 cursor-pointer"
-                      >
-                        Start 30s Arena
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onWorldBossAction('AUTO')}
-                        className="col-span-2 px-2 py-1 text-[10px] font-mono bg-[#151828] hover:bg-[#1e2338] border border-[#2f3650] text-slate-300 cursor-pointer"
-                      >
-                        Reset to Hourly Auto Schedule
-                      </button>
-                    </>
-                  )}
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => onWarpToBeachGate('iron_golem')}
+                      className="px-1.5 py-1.5 text-[10px] font-semibold bg-amber-950/60 hover:bg-amber-900/70 border border-amber-500/60 text-amber-100 cursor-pointer"
+                    >
+                      Colosseum Gate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onWarpToBeachGate('giant_spider')}
+                      className="px-1.5 py-1.5 text-[10px] font-semibold bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-500/60 text-emerald-100 cursor-pointer"
+                    >
+                      Spider Lair Gate
+                    </button>
+                  </div>
+                )}
+                {onForceWorldBoss && (
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onForceWorldBoss('RANDOM')}
+                      className="px-2 py-1 text-[10px] font-semibold bg-purple-950/70 hover:bg-purple-900/70 border border-purple-400/60 text-purple-100 cursor-pointer"
+                    >
+                      Roll Random Boss
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onForceWorldBoss('kraken')}
+                      className="px-2 py-1 text-[10px] font-semibold bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-500/50 text-cyan-200 cursor-pointer"
+                    >
+                      Spawn Kraken
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onForceWorldBoss('iron_golem')}
+                      className="px-2 py-1 text-[10px] font-semibold bg-amber-950/60 hover:bg-amber-900/70 border border-amber-500/50 text-amber-200 cursor-pointer"
+                    >
+                      Spawn Iron Golem
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onForceWorldBoss('giant_spider')}
+                      className="px-2 py-1 text-[10px] font-semibold bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-500/50 text-emerald-200 cursor-pointer"
+                    >
+                      Spawn Giant Spider
+                    </button>
+                  </div>
+                )}
+                {onWorldBossAction && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onWorldBossAction('GATE_WAIT')}
+                      className="px-2 py-1.5 text-[11px] font-semibold bg-amber-950/60 hover:bg-amber-900/70 border border-amber-500/60 text-amber-200 cursor-pointer"
+                    >
+                      Start 5m Wait
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onWorldBossAction('BRIDGE_OPEN')}
+                      className="px-2 py-1.5 text-[11px] font-semibold bg-sky-950/60 hover:bg-sky-900/70 border border-sky-500/60 text-sky-200 cursor-pointer"
+                    >
+                      Open Gate Now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onWorldBossAction('ARENA_COUNTDOWN')}
+                      className="col-span-2 px-2 py-1.5 text-[11px] font-semibold bg-rose-950/60 hover:bg-rose-900/70 border border-rose-500/60 text-rose-200 cursor-pointer"
+                    >
+                      Start 30s Arena Countdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onWorldBossAction('AUTO')}
+                      className="col-span-2 px-2 py-1 text-[10px] font-mono bg-[#151828] hover:bg-[#1e2338] border border-[#2f3650] text-slate-300 cursor-pointer"
+                    >
+                      Reset to Hourly Auto Schedule
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

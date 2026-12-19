@@ -87,6 +87,8 @@ interface GameHUDProps {
   onStoreAllKeys?: () => number | void;
   onUnequipPet?: () => void;
   isVipUnlocked?: boolean;
+  chatOpen?: boolean;
+  onLinkItemToChat?: (item: ItemDefinition) => boolean;
 }
 
 type DragPayload =
@@ -108,6 +110,7 @@ function tierTextColor(tier: string): string {
   if (tier === 'MR') return 'text-fuchsia-300';
   if (tier === 'UR' || tier === 'UT') return 'text-cyan-300';
   if (tier === 'R') return 'text-emerald-300';
+  if (tier === 'GOLD') return 'text-yellow-300';
   if (tier === 'KEY') return 'text-amber-300';
   if (tier === 'T8') return 'text-pink-300';
   if (tier === 'T7') return 'text-red-300';
@@ -159,9 +162,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onStoreAllKeys,
   onUnequipPet,
   isVipUnlocked = false,
+  chatOpen = false,
+  onLinkItemToChat,
 }) => {
   const sprites = useMemo(() => getSpriteBank(), []);
-  const [rightTab, setRightTab] = useState<'character' | 'keys' | 'professions'>('character');
+  const [rightTab, setRightTab] = useState<'character' | 'stats' | 'keys' | 'professions'>('character');
   const [profFilter, setProfFilter] = useState<'all' | ProfessionId>('all');
   const [craftBusyId, setCraftBusyId] = useState<string | null>(null);
   const [craftMsg, setCraftMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -483,9 +488,16 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         type="button"
         data-drop-target={`equip_${slot}`}
         onPointerDown={(e) => beginPointerDrag({ kind: 'equip', slot }, item, e)}
-        onClick={() => {
+        onClick={(e) => {
           if (suppressClickRef.current) return;
-          onUnequip(slot);
+          if (e.shiftKey && item) onDropEquip?.(slot);
+          else onUnequip(slot);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (item && onLinkItemToChat?.(item)) {
+            e.stopPropagation();
+          }
         }}
         onMouseEnter={(e) => !dragPayload && handleSlotEnter(item, e)}
         onMouseMove={(e) => !dragPayload && handleSlotMove(item, e)}
@@ -580,8 +592,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 </span>
                 {hud.cloaked && <span className="text-violet-300 ml-0.5">· Cloaked</span>}
               </div>
-              <div className="text-[11px] font-mono text-amber-400 tabular-nums">
-                Fame {hud.fame} · Best {hud.bestFame}
+              <div className="text-[11px] font-mono text-amber-400 tabular-nums leading-tight">
+                Fame {hud.fame}
+              </div>
+              <div className="text-[11px] font-mono text-amber-400 tabular-nums leading-tight">
+                Best {hud.bestFame}
               </div>
             </div>
           </div>
@@ -596,19 +611,33 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </button>
         </div>
 
-        {/* Top-Right HUD Tab Bar: Character · Key Pouch · Professions */}
-        <div className="grid grid-cols-3 gap-0.5 bg-[#0e1017] border border-[#252a38] p-0.5">
+        {/* Top-Right HUD Tab Bar: Character · Stats · Key Pouch · Professions */}
+        <div className="grid grid-cols-4 gap-0.5 bg-[#0e1017] border border-[#252a38] p-0.5">
           <button
             type="button"
             onClick={() => setRightTab('character')}
-            className={`py-1 text-[10px] font-mono font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+            className={`py-1 text-[10px] font-mono font-semibold flex items-center justify-center gap-0.5 transition-colors cursor-pointer ${
               rightTab === 'character'
                 ? 'bg-[#1c2233] text-amber-300 border border-amber-500/40'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
-            <Shield className="w-3 h-3" />
+            <Shield className="w-3 h-3 shrink-0" />
             Char
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRightTab('stats');
+              setHoveredItem(null);
+            }}
+            className={`py-1 text-[10px] font-mono font-semibold flex items-center justify-center gap-0.5 transition-colors cursor-pointer ${
+              rightTab === 'stats'
+                ? 'bg-[#1c2233] text-sky-300 border border-sky-500/40'
+                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+            }`}
+          >
+            Stats
           </button>
           <button
             type="button"
@@ -616,14 +645,14 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               setRightTab('keys');
               setHoveredItem(null);
             }}
-            className={`py-1 text-[10px] font-mono font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+            className={`py-1 text-[10px] font-mono font-semibold flex items-center justify-center gap-0.5 transition-colors cursor-pointer ${
               rightTab === 'keys'
                 ? 'bg-[#1c2233] text-yellow-300 border border-yellow-500/50'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
-            <KeyRound className="w-3 h-3" />
-            Keys ({storedKeyCount})
+            <KeyRound className="w-3 h-3 shrink-0" />
+            Keys{storedKeyCount > 0 ? ` (${storedKeyCount})` : ''}
           </button>
           <button
             type="button"
@@ -631,13 +660,13 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               setRightTab('professions');
               setHoveredItem(null);
             }}
-            className={`py-1 text-[10px] font-mono font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+            className={`py-1 text-[10px] font-mono font-semibold flex items-center justify-center gap-0.5 transition-colors cursor-pointer ${
               rightTab === 'professions'
                 ? 'bg-[#1c2233] text-emerald-300 border border-emerald-500/40'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
-            <Pickaxe className="w-3 h-3" />
+            <Pickaxe className="w-3 h-3 shrink-0" />
             Profs
           </button>
         </div>
@@ -684,6 +713,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                         if (suppressClickRef.current || !item) return;
                         if (e.shiftKey) onDropKeyPouch?.(idx);
                         else showPouchNotice(onMoveKeyPouchToInv?.(idx));
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        if (item && onLinkItemToChat?.(item)) {
+                          e.stopPropagation();
+                        }
                       }}
                       onMouseEnter={(e) => !dragPayload && handleSlotEnter(item, e)}
                       onMouseMove={(e) => !dragPayload && handleSlotMove(item, e)}
@@ -741,6 +776,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                         else if (isKey) showPouchNotice(onMoveKeyInvToPouch?.(idx));
                         else onClickInventory(idx);
                       }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        if (item && onLinkItemToChat?.(item)) {
+                          e.stopPropagation();
+                        }
+                      }}
                       onMouseEnter={(e) => !dragPayload && handleSlotEnter(item, e)}
                       onMouseMove={(e) => !dragPayload && handleSlotMove(item, e)}
                       onMouseLeave={handleSlotLeave}
@@ -790,6 +831,42 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
             )}
           </div>
+        ) : rightTab === 'stats' ? (
+          /* DEDICATED STATS TAB */
+          <div className="space-y-2">
+            <div className="bg-[#11141d] border border-[#252a38] p-2 space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-mono font-bold text-sky-300">
+                <span>Combat Stats</span>
+                <span className="text-[10px] text-slate-400">Lv {hud.level}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {renderStatRow('ATT', 'att')}
+                {renderStatRow('DEF', 'def')}
+                {renderStatRow('SPD', 'spd')}
+                {renderStatRow('DEX', 'dex')}
+                {renderStatRow('VIT', 'vit')}
+                {renderStatRow('WIS', 'wis')}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-[#23293a] text-[10px] font-mono">
+                <div className="bg-[#0e1017] border border-[#262b3b] px-2 py-1 flex items-center justify-between">
+                  <span className="text-slate-400">MAX HP</span>
+                  <span className="text-red-300 font-bold tabular-nums">{hud.totalStats.maxHp}</span>
+                </div>
+                <div className="bg-[#0e1017] border border-[#262b3b] px-2 py-1 flex items-center justify-between">
+                  <span className="text-slate-400">MAX MP</span>
+                  <span className="text-sky-300 font-bold tabular-nums">{hud.totalStats.maxMp}</span>
+                </div>
+                <div className="bg-[#0e1017] border border-[#262b3b] px-2 py-1 flex items-center justify-between">
+                  <span className="text-slate-400">FAME</span>
+                  <span className="text-amber-300 font-bold tabular-nums">{hud.fame}</span>
+                </div>
+                <div className="bg-[#0e1017] border border-[#262b3b] px-2 py-1 flex items-center justify-between">
+                  <span className="text-slate-400">BEST</span>
+                  <span className="text-amber-300 font-bold tabular-nums">{hud.bestFame}</span>
+                </div>
+              </div>
+            </div>
+          </div>
         ) : rightTab === 'character' ? (
           <>
             {/* XP, HP, MP Bars */}
@@ -835,15 +912,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
             </div>
 
-            {/* 6 Core Combat Stats */}
-            <div className="grid grid-cols-2 gap-1">
-              {renderStatRow('ATT', 'att')}
-              {renderStatRow('DEF', 'def')}
-              {renderStatRow('SPD', 'spd')}
-              {renderStatRow('DEX', 'dex')}
-              {renderStatRow('VIT', 'vit')}
-              {renderStatRow('WIS', 'wis')}
-            </div>
+            {/* 6 Core Combat Stats moved to the Stats tab so loot bags & chests stay visible without scrolling */}
 
             {/* 6 Equipment Slots (including permanent account PET slot) */}
             <div>
@@ -947,7 +1016,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             <div>
               <div className="text-[10px] font-medium text-slate-400 mb-0.5 flex items-center justify-between">
                 <span>Inventory</span>
-                <span className="font-mono text-[9px] text-slate-500">Click/Drag · Shift drop</span>
+                <span className={`font-mono text-[9px] ${chatOpen ? 'text-sky-300' : 'text-slate-500'}`}>
+                  {chatOpen ? 'R-Click link · Shift drop' : 'Click/Drag · Shift drop'}
+                </span>
               </div>
               <div className="grid grid-cols-4 gap-1 bg-[#12151e] border border-[#262b3b] p-1.5">
                 {hud.inventory.map((item, idx) => {
@@ -964,6 +1035,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                         if (suppressClickRef.current) return;
                         if (e.shiftKey) onDropInventory(idx);
                         else onClickInventory(idx);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        if (item && onLinkItemToChat?.(item)) {
+                          e.stopPropagation();
+                        }
                       }}
                       onMouseEnter={(e) => !dragPayload && handleSlotEnter(item, e)}
                       onMouseMove={(e) => !dragPayload && handleSlotMove(item, e)}
@@ -1425,6 +1502,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 : hoveredItem.abilityKind === 'tome' && hoveredItem.healAmount
                 ? `Heal +${hoveredItem.healAmount} · Burst ${hoveredItem.spellMinDmg}–${hoveredItem.spellMaxDmg} · MP ${hoveredItem.mpCost ?? 0}`
                 : `Ability: ${hoveredItem.spellProjectiles ?? 1}x ${hoveredItem.spellMinDmg ?? 0}–${hoveredItem.spellMaxDmg ?? 0} · MP ${hoveredItem.mpCost ?? 0}`}
+            </div>
+          )}
+          {hoveredItem.goldMin !== undefined && hoveredItem.goldMax !== undefined && (
+            <div className="text-[11px] font-mono text-amber-300 tabular-nums">
+              Contains {hoveredItem.goldMin.toLocaleString()}–{hoveredItem.goldMax.toLocaleString()} Mystery Gold (Click to open)
             </div>
           )}
           {hoveredItem.bonuses && (

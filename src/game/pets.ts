@@ -428,9 +428,45 @@ export function formatDurationMs(ms: number): string {
   return `${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
 }
 
+export interface PetEggRollResult {
+  pet: PetDefinition;
+  baseChance: number;
+  effectiveChance: number;
+  chanceLabel: string;
+}
+
+export function formatDropOdds(chance: number): string {
+  if (!Number.isFinite(chance) || chance <= 0) return '1/???';
+  if (chance >= 1) return '1/1';
+  const denom = Math.max(1, Math.round(1 / chance));
+  return `1/${denom.toLocaleString()}`;
+}
+
 /**
- * Rolls a very rare pet egg drop scaled cleanly by enemy zone, dungeon tier, raid, or world boss.
- * `luckMult` is the equipped pet's luck bonus (e.g. 0.25 => 1.25x egg chance).
+ * Identifies summoned/pre-boss/phase minions across all current and future bosses
+ * so they always roll from the extremely rare minion pet egg table.
+ */
+export function isBossMinionOrSummon(kind: string): boolean {
+  const k = kind.toLowerCase();
+  return (
+    k === 'mini_octopus' ||
+    k === 'golem_minion' ||
+    k === 'spider_minion' ||
+    k.startsWith('mini_') ||
+    k.includes('_minion') ||
+    k.includes('spiderling') ||
+    k.includes('hatchling') ||
+    k.includes('tentacle') ||
+    k.includes('sentinel_add') ||
+    k.includes('_add')
+  );
+}
+
+/**
+ * Rolls a very rare pet egg drop scaled strictly by enemy role, zone, dungeon tier, raid, or world boss.
+ * Uses mutually-exclusive cumulative brackets so reported odds are mathematically exact.
+ * Boss minions / small octopuses / pre-boss summons always roll an extremely rare table.
+ * `luckMult` is the equipped pet's luck bonus (e.g. 0.25 => 1.25x egg chance, capped at 3x).
  */
 export function rollPetEggForKill(opts: {
   kind: string;
@@ -438,106 +474,204 @@ export function rollPetEggForKill(opts: {
   dungeonId?: string;
   isDungeonBoss?: boolean;
   isRaid?: boolean;
+  isMinion?: boolean;
   dungeonDifficulty?: number;
   isElder?: boolean;
   luckMult?: number;
-}): PetDefinition | null {
-  const luckScale = 1 + Math.max(0, opts.luckMult ?? 0);
-  const check = (baseChance: number) => Math.random() < Math.min(0.4, baseChance * luckScale);
+}): PetEggRollResult | null {
+  const luckScale = 1 + Math.min(2.0, Math.max(0, opts.luckMult ?? 0));
+  const roll = Math.random();
+  let cursor = 0;
 
-  // World Boss Kraken: generous boss egg roll with tiny God pet chance
-  if (opts.kind === 'world_boss_kraken') {
-    if (check(0.004)) return PET_DEFS.celestial_seraph;
-    if (check(0.011)) return PET_DEFS.abyssal_dragon;
-    if (check(0.024)) return PET_DEFS.astral_phoenix;
-    if (check(0.04)) return PET_DEFS.arcane_griffin;
-    if (check(0.06)) return PET_DEFS.shadow_panther;
-    if (check(0.08)) return PET_DEFS.storm_hawk;
+  const tryBracket = (pet: PetDefinition | undefined, baseChance: number): PetEggRollResult | null => {
+    if (!pet || baseChance <= 0) return null;
+    const effective = Math.min(0.4, baseChance * luckScale);
+    if (roll >= cursor && roll < cursor + effective) {
+      return {
+        pet,
+        baseChance,
+        effectiveChance: effective,
+        chanceLabel: formatDropOdds(effective),
+      };
+    }
+    cursor += effective;
     return null;
+  };
+
+  // World Bosses (Kraken, Iron Golem, Giant Spider, and any future world_boss_* entity)
+  if (opts.kind.startsWith('world_boss_')) {
+    return (
+      tryBracket(PET_DEFS.celestial_seraph, 0.00025) ?? // 1/4,000
+      tryBracket(PET_DEFS.abyssal_dragon, 0.0008) ??    // 1/1,250
+      tryBracket(PET_DEFS.astral_phoenix, 0.002) ??     // 1/500
+      tryBracket(PET_DEFS.arcane_griffin, 0.004) ??     // 1/250
+      tryBracket(PET_DEFS.shadow_panther, 0.0065) ??    // 1/154
+      tryBracket(PET_DEFS.storm_hawk, 0.01) ??          // 1/100
+      null
+    );
   }
 
-  // Crimson Raid Boss: best chance for God Pet Egg
+  // Boss minions / small octopuses / pre-boss summons: EXTREMELY rare
+  if (opts.isMinion || isBossMinionOrSummon(opts.kind)) {
+    return (
+      tryBracket(PET_DEFS.storm_hawk, 0.0002) ??        // 1/5,000
+      tryBracket(PET_DEFS.sand_fox, 0.0003) ??          // 1/3,333
+      tryBracket(PET_DEFS.frost_owl, 0.0004) ??         // 1/2,500
+      null
+    );
+  }
+
+  // Raid Bosses (Crimson Raid & future raids): best chance for God Pet Egg
   if (opts.isRaid && opts.isDungeonBoss) {
-    if (check(0.007)) return PET_DEFS.celestial_seraph;
-    if (check(0.018)) return PET_DEFS.abyssal_dragon;
-    if (check(0.036)) return PET_DEFS.astral_phoenix;
-    if (check(0.06)) return PET_DEFS.arcane_griffin;
-    if (check(0.08)) return PET_DEFS.shadow_panther;
-    return null;
+    return (
+      tryBracket(PET_DEFS.celestial_seraph, 0.0004) ??  // 1/2,500
+      tryBracket(PET_DEFS.abyssal_dragon, 0.0012) ??    // 1/833
+      tryBracket(PET_DEFS.astral_phoenix, 0.0025) ??    // 1/400
+      tryBracket(PET_DEFS.arcane_griffin, 0.005) ??     // 1/200
+      tryBracket(PET_DEFS.shadow_panther, 0.008) ??     // 1/125
+      null
+    );
   }
 
-  // Raid trash mobs
+  // Raid trash / pre-boss minions: extremely rare
   if (opts.isRaid) {
-    if (check(0.0012)) return PET_DEFS.abyssal_dragon;
-    if (check(0.003)) return PET_DEFS.astral_phoenix;
-    if (check(0.006)) return PET_DEFS.arcane_griffin;
-    if (check(0.008)) return PET_DEFS.shadow_panther;
-    if (check(0.008)) return PET_DEFS.storm_hawk;
-    return null;
+    return (
+      tryBracket(PET_DEFS.abyssal_dragon, 0.00005) ??   // 1/20,000
+      tryBracket(PET_DEFS.astral_phoenix, 0.00012) ??   // 1/8,333
+      tryBracket(PET_DEFS.arcane_griffin, 0.00025) ??   // 1/4,000
+      tryBracket(PET_DEFS.shadow_panther, 0.0004) ??    // 1/2,500
+      tryBracket(PET_DEFS.storm_hawk, 0.0005) ??        // 1/2,000
+      null
+    );
   }
 
-  // Dungeon bosses: noticeably better chance for Rares & higher tiers
+  // Dungeon bosses: rare chase drops, significantly higher than dungeon minions
   if (opts.isDungeonBoss) {
     const diff = opts.dungeonDifficulty ?? 1;
     if (diff >= 5) {
-      if (check(0.009)) return PET_DEFS.abyssal_dragon;
-      if (check(0.025)) return PET_DEFS.astral_phoenix;
-      if (check(0.045)) return PET_DEFS.arcane_griffin;
-      if (check(0.065)) return PET_DEFS.shadow_panther;
-      if (check(0.07)) return PET_DEFS.storm_hawk;
-    } else if (diff >= 3) {
-      if (check(0.015)) return PET_DEFS.astral_phoenix;
-      if (check(0.035)) return PET_DEFS.arcane_griffin;
-      if (check(0.055)) return PET_DEFS.sand_fox;
-      if (check(0.065)) return PET_DEFS.frost_owl;
-    } else {
-      if (check(0.024)) return PET_DEFS.arcane_griffin;
-      if (check(0.05)) return PET_DEFS.ember_beetle;
-      if (check(0.065)) return PET_DEFS.beach_crab;
+      return (
+        tryBracket(PET_DEFS.abyssal_dragon, 0.0008) ??  // 1/1,250
+        tryBracket(PET_DEFS.astral_phoenix, 0.002) ??   // 1/500
+        tryBracket(PET_DEFS.arcane_griffin, 0.0045) ??  // 1/222
+        tryBracket(PET_DEFS.shadow_panther, 0.0075) ??  // 1/133
+        tryBracket(PET_DEFS.storm_hawk, 0.01) ??        // 1/100
+        null
+      );
     }
-    return null;
+    if (diff >= 3) {
+      return (
+        tryBracket(PET_DEFS.astral_phoenix, 0.001) ??   // 1/1,000
+        tryBracket(PET_DEFS.arcane_griffin, 0.0028) ??  // 1/357
+        tryBracket(PET_DEFS.sand_fox, 0.006) ??         // 1/167
+        tryBracket(PET_DEFS.frost_owl, 0.0085) ??       // 1/118
+        null
+      );
+    }
+    return (
+      tryBracket(PET_DEFS.arcane_griffin, 0.0015) ??    // 1/667
+      tryBracket(PET_DEFS.ember_beetle, 0.005) ??       // 1/200
+      tryBracket(PET_DEFS.beach_crab, 0.008) ??         // 1/125
+      null
+    );
   }
 
-  // Regular dungeon mobs
+  // Regular dungeon mobs / pre-boss minions: extremely rare
   if (opts.dungeonId) {
     const diff = opts.dungeonDifficulty ?? 1;
     if (diff >= 5) {
-      if (check(0.0025)) return PET_DEFS.arcane_griffin;
-      if (check(0.0045)) return PET_DEFS.shadow_panther;
-      if (check(0.006)) return PET_DEFS.storm_hawk;
-    } else if (diff >= 3) {
-      if (check(0.002)) return PET_DEFS.arcane_griffin;
-      if (check(0.0045)) return PET_DEFS.sand_fox;
-      if (check(0.0055)) return PET_DEFS.frost_owl;
-    } else {
-      if (check(0.0015)) return PET_DEFS.arcane_griffin;
-      if (check(0.004)) return PET_DEFS.ember_beetle;
-      if (check(0.005)) return PET_DEFS.beach_crab;
+      return (
+        tryBracket(PET_DEFS.arcane_griffin, 0.00008) ?? // 1/12,500
+        tryBracket(PET_DEFS.shadow_panther, 0.00018) ?? // 1/5,556
+        tryBracket(PET_DEFS.storm_hawk, 0.0003) ??      // 1/3,333
+        null
+      );
     }
-    return null;
+    if (diff >= 3) {
+      return (
+        tryBracket(PET_DEFS.arcane_griffin, 0.00006) ?? // 1/16,667
+        tryBracket(PET_DEFS.sand_fox, 0.00015) ??       // 1/6,667
+        tryBracket(PET_DEFS.frost_owl, 0.00025) ??      // 1/4,000
+        null
+      );
+    }
+    return (
+      tryBracket(PET_DEFS.arcane_griffin, 0.00005) ??   // 1/20,000
+      tryBracket(PET_DEFS.ember_beetle, 0.00015) ??     // 1/6,667
+      tryBracket(PET_DEFS.beach_crab, 0.00025) ??       // 1/4,000
+      null
+    );
   }
 
-  // World mobs: very rare, scaling strictly with zone difficulty
-  const elderBoost = opts.isElder ? 2.2 : 1.0;
+  // Overworld mobs: very rare chase drops scaling strictly by zone difficulty
+  const elderBoost = opts.isElder ? 1.8 : 1.0;
   if (opts.zone === 'BEACH') {
-    if (check(0.0012 * elderBoost)) return PET_DEFS.moss_slime;
-    if (check(0.0026 * elderBoost)) return PET_DEFS.copper_pup;
-  } else if (opts.zone === 'LOWLANDS') {
-    if (check(0.0007 * elderBoost)) return PET_DEFS.ember_beetle;
-    if (check(0.0016 * elderBoost)) return PET_DEFS.beach_crab;
-    if (check(0.0024 * elderBoost)) return PET_DEFS.moss_slime;
-  } else if (opts.zone === 'HIGHLANDS') {
-    if (check(0.0004 * elderBoost)) return PET_DEFS.arcane_griffin;
-    if (check(0.001 * elderBoost)) return PET_DEFS.sand_fox;
-    if (check(0.0016 * elderBoost)) return PET_DEFS.frost_owl;
-    if (check(0.0024 * elderBoost)) return PET_DEFS.ember_beetle;
-  } else if (opts.zone === 'GODLANDS') {
-    if (check(0.0003 * elderBoost)) return PET_DEFS.astral_phoenix;
-    if (check(0.0007 * elderBoost)) return PET_DEFS.arcane_griffin;
-    if (check(0.0012 * elderBoost)) return PET_DEFS.shadow_panther;
-    if (check(0.0018 * elderBoost)) return PET_DEFS.storm_hawk;
-    if (check(0.0024 * elderBoost)) return PET_DEFS.sand_fox;
+    return (
+      tryBracket(PET_DEFS.moss_slime, 0.00012 * elderBoost) ??      // 1/8,333
+      tryBracket(PET_DEFS.copper_pup, 0.00025 * elderBoost) ??      // 1/4,000
+      null
+    );
+  }
+  if (opts.zone === 'LOWLANDS') {
+    return (
+      tryBracket(PET_DEFS.ember_beetle, 0.00008 * elderBoost) ??    // 1/12,500
+      tryBracket(PET_DEFS.beach_crab, 0.00016 * elderBoost) ??      // 1/6,250
+      tryBracket(PET_DEFS.moss_slime, 0.00024 * elderBoost) ??      // 1/4,167
+      null
+    );
+  }
+  if (opts.zone === 'HIGHLANDS') {
+    return (
+      tryBracket(PET_DEFS.arcane_griffin, 0.00004 * elderBoost) ??  // 1/25,000
+      tryBracket(PET_DEFS.sand_fox, 0.0001 * elderBoost) ??         // 1/10,000
+      tryBracket(PET_DEFS.frost_owl, 0.00016 * elderBoost) ??       // 1/6,250
+      tryBracket(PET_DEFS.ember_beetle, 0.00024 * elderBoost) ??    // 1/4,167
+      null
+    );
+  }
+  if (opts.zone === 'GODLANDS') {
+    return (
+      tryBracket(PET_DEFS.astral_phoenix, 0.00003 * elderBoost) ??  // 1/33,333
+      tryBracket(PET_DEFS.arcane_griffin, 0.00007 * elderBoost) ??  // 1/14,286
+      tryBracket(PET_DEFS.shadow_panther, 0.00012 * elderBoost) ??  // 1/8,333
+      tryBracket(PET_DEFS.storm_hawk, 0.00018 * elderBoost) ??      // 1/5,556
+      tryBracket(PET_DEFS.sand_fox, 0.00024 * elderBoost) ??        // 1/4,167
+      null
+    );
   }
 
   return null;
+}
+
+/**
+ * Fallback rarity label when an egg wasn't rolled directly from a kill (e.g., hatching or manual grant).
+ */
+export function getDefaultEggOddsLabel(petId: string): string {
+  const pet = getPetDef(petId);
+  if (!pet) return 'Rare';
+  switch (pet.tier) {
+    case 'G':
+      return '1/4,000';
+    case 'MR':
+      return '1/1,250';
+    case 'UR':
+      return '1/500';
+    case 'R':
+      return '1/250';
+    case 'T8':
+      return '1/8,333';
+    case 'T7':
+      return '1/5,000';
+    case 'T6':
+      return '1/4,167';
+    case 'T5':
+      return '1/6,250';
+    case 'T4':
+      return '1/4,167';
+    case 'T3':
+      return '1/6,250';
+    case 'T2':
+      return '1/4,167';
+    default:
+      return '1/4,000';
+  }
 }

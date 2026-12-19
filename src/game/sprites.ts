@@ -1544,20 +1544,20 @@ export function getSpriteBank(): SpriteBank {
     { G: '#0d9488', g: '#2dd4bf', W: '#f8fafc', K: '#0f172a' }
   );
 
-  // Tutorial Miniboss (Crypt Warden)
+  // Tutorial Midway Elite (Shadow Vanguard)
   reg(
-    'enemy_tutorial_boss',
+    'enemy_tutorial_elite',
     [
-      '..YY........YY..',
-      '..YY.SSSSSS.YY..',
-      '...YSSssssSSY...',
+      '...PP......PP...',
+      '..PPPSSSSSSPPP..',
+      '...PSSssssSSP...',
       '....SSKKKKSS....',
-      '....SKRKKRKS....',
+      '....SKVKKVKS....',
       '....SSSSSSSS....',
-      '..CCSSSSSSSSCC..',
-      '.CCcSSYYYYSScCC.',
-      '.CCcSSSSSSSScCC.',
-      '.CCC.SSSSSS.CCC.',
+      '..VVSSSSSSSSVV..',
+      '.VVvSSPPPPSSvVV.',
+      '.VVvSSssssSSvVV.',
+      '.VVV.SSSSSS.VVV.',
       '.....SS..SS.....',
       '....SSS..SSS....',
       '...KKKK..KKKK...',
@@ -1565,7 +1565,31 @@ export function getSpriteBank(): SpriteBank {
       '................',
       '................',
     ],
-    { Y: '#facc15', S: '#475569', s: '#94a3b8', K: '#0f172a', R: '#ef4444', C: '#7c2d12', c: '#ea580c' }
+    { P: '#7e22ce', S: '#334155', s: '#94a3b8', K: '#0f172a', V: '#c084fc', v: '#e9d5ff' }
+  );
+
+  // Tutorial Demi-Boss (Hollow Shadowlord)
+  reg(
+    'enemy_tutorial_boss',
+    [
+      '.YY..PPPPPP..YY.',
+      '..YPPppppppPPY..',
+      '..PPpKKKKKKpPP..',
+      '..PPKVVKKVVKP...',
+      '..PPKKkkkkKKPP..',
+      '...PPPPPPPPPP...',
+      '..DDPPPPPPPPDD..',
+      '.DDdPYYYYYYPdDD.',
+      '.DDdPPPPPPPPdDD.',
+      '.DDpPddddddPpDD.',
+      '.DDD.PPPPPP.DDD.',
+      '....PPp..pPP....',
+      '...PPK....KPP...',
+      '...KK......KK...',
+      '................',
+      '................',
+    ],
+    { Y: '#facc15', P: '#312e81', p: '#5b21b6', K: '#09090b', V: '#f0abfc', k: '#a855f7', D: '#1e1b4b', d: '#7c3aed' }
   );
 
   // Mini Octopus (World Boss bridge & submerge wave minions)
@@ -2467,6 +2491,24 @@ export function getSpriteBank(): SpriteBank {
   reg('item_greater_mp_pot', greaterPotGrid, { Y: '#facc15', B: '#f8fafc', p: '#2563eb', W: '#dbeafe' });
   reg('item_elixir_renewal', greaterPotGrid, { Y: '#facc15', B: '#f8fafc', p: '#a855f7', W: '#fae8ff' });
 
+  const goldSackGrid = [
+    '............',
+    '....KKKK....',
+    '....GGGG....',
+    '....TTTT....',
+    '...KBBBBK...',
+    '..KBBBBBBK..',
+    '..KBBggBBK..',
+    '..KBBGGGBK..',
+    '..KBBBBBBK..',
+    '...KKKKKK...',
+    '............',
+    '............',
+  ];
+  reg('item_gold_sack_small', goldSackGrid, { K: '#451a03', G: '#facc15', g: '#fef08a', T: '#d97706', B: '#92400e' });
+  reg('item_gold_sack_medium', goldSackGrid, { K: '#3b0764', G: '#fde047', g: '#ffffff', T: '#f59e0b', B: '#7c2d12' });
+  reg('item_gold_sack_large', goldSackGrid, { K: '#422006', G: '#fde047', g: '#ffffff', T: '#38bdf8', B: '#b45309' });
+
   // Colored Nexus Portals (Vault = Amber/Gold, Auction = Violet, Housing = Emerald)
   const portalGrid0 = [
     '.....CCCCCC.....',
@@ -2546,6 +2588,56 @@ export function getSpriteBank(): SpriteBank {
     g: '#22c55e',
     B: '#78350f',
   });
+
+  reg('npc_quest_guide', npcMerchantGrid, {
+    Y: '#ca8a04',
+    y: '#fef08a',
+    S: '#e2e8f0',
+    F: '#ffdbac',
+    K: '#0f172a',
+    G: '#1d4ed8',
+    g: '#60a5fa',
+    B: '#475569',
+  });
+
+  // Old Gandalf-style Dwarf Quest Master (Commander Vael)
+  reg(
+    'npc_quest_commander',
+    [
+      '......HH........',
+      '.....HhhH.......',
+      '....HhhhH...y...',
+      '...HHhhhHH.yCy..',
+      '..HHhhhhhHH.T...',
+      '..WWWWWWWW..T...',
+      '...WKFFKW...T...',
+      '...WWWWWW...T...',
+      '..GGWWWWGG..T...',
+      '..GgWWWWgG.FT...',
+      '..GGwWWwGG..T...',
+      '..GGBYYBGG..T...',
+      '..GGGGGGGG..T...',
+      '...GGwwGG...T...',
+      '...bb..bb.......',
+      '..bbb..bbb......',
+    ],
+    {
+      H: '#334155',
+      h: '#64748b',
+      G: '#475569',
+      g: '#94a3b8',
+      W: '#f8fafc',
+      w: '#cbd5e1',
+      F: '#f1c27d',
+      K: '#0f172a',
+      B: '#78350f',
+      Y: '#facc15',
+      T: '#92400e',
+      C: '#fef08a',
+      y: '#38bdf8',
+      b: '#1e293b',
+    }
+  );
 
   reg('npc_vault', npcMerchantGrid, {
     Y: '#94a3b8',

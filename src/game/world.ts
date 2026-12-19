@@ -4,6 +4,7 @@ import {
   EnemyKind,
   FortressInfo,
   MapId,
+  WorldBossId,
   WorldChest,
   WorldGatherNode,
   ZoneId,
@@ -84,7 +85,9 @@ export type NpcActionId =
   | 'crate_sanctum'
   | 'crate_keeper'
   | 'leaderboard'
-  | 'bank';
+  | 'bank'
+  | 'quest_tutorial_start'
+  | 'quest_nexus_turnin';
 
 export interface WorldNpc {
   id: string;
@@ -96,6 +99,7 @@ export interface WorldNpc {
   actionId: NpcActionId;
   prompt: string;
   accentColor: string;
+  questId?: string;
 }
 
 export interface DungeonConfig {
@@ -296,6 +300,13 @@ export interface GameMap {
   breakableWalls?: BreakableWall[];
   bossChestTile?: { x: number; y: number };
   worldBossGate?: { x: number; y: number };
+  worldBossGates?: Partial<
+    Record<
+      WorldBossId,
+      { x: number; y: number; label: string; arenaName: string; biomeName: string }
+    >
+  >;
+  worldBossId?: WorldBossId;
   arenaGateTiles?: { tx: number; ty: number }[];
   seed?: number;
   dungeonSpawns?: DungeonSpawnPoint[];
@@ -363,7 +374,7 @@ export function biomeCodeToZone(code: number): ZoneId {
 }
 
 export function createTutorialMap(): GameMap {
-  const size = 48;
+  const size = 80;
   const tiles = new Uint8Array(size * size);
   const biomes = new Uint8Array(size * size);
   const solid = new Uint8Array(size * size);
@@ -384,29 +395,63 @@ export function createTutorialMap(): GameMap {
     }
   };
 
-  // Room 1: Starting small chamber (west)
-  carveRect(6, 19, 12, 27);
-  // Corridor 1 -> 2
-  carveRect(13, 22, 14, 24);
-  // Room 2: Easy mobs skirmish room (center)
-  carveRect(15, 17, 25, 29);
-  // Secret Alcove north of Room 2 (sealed behind a breakable cracked wall)
-  carveRect(18, 10, 22, 14);
-  carveRect(19, 15, 21, 16);
-  // Corridor 2 -> 3
-  carveRect(26, 22, 28, 24);
-  // Room 3: Miniboss sanctum (east)
-  carveRect(29, 16, 41, 30);
-
-  // Carpet runner guiding player east through the rooms
-  for (let x = 8; x <= 39; x++) {
-    const idx = 23 * size + x;
-    if (solid[idx] === 0) {
-      tiles[idx] = TileKind.NEXUS_CARPET;
+  const paintRunnerH = (x0: number, x1: number, y: number) => {
+    for (let x = Math.min(x0, x1); x <= Math.max(x0, x1); x++) {
+      const idx = y * size + x;
+      if (solid[idx] === 0) tiles[idx] = TileKind.NEXUS_CARPET;
     }
-  }
+  };
+  const paintRunnerV = (x: number, y0: number, y1: number) => {
+    for (let y = Math.min(y0, y1); y <= Math.max(y0, y1); y++) {
+      const idx = y * size + x;
+      if (solid[idx] === 0) tiles[idx] = TileKind.NEXUS_CARPET;
+    }
+  };
 
-  // Border walls around carved floor tiles
+  // === Winding Non-Linear Tutorial Crypt Layout (80x80) ===
+  // 1) Entrance Chamber (southwest)
+  carveRect(6, 54, 14, 62);
+  // Hall 1 heading NORTH (breakable barricade teaches shooting walls)
+  carveRect(9, 49, 11, 53);
+  // 2) West Hall (slime skirmish #1)
+  carveRect(6, 37, 16, 48);
+  // Hall 2 winding further NORTH
+  carveRect(9, 26, 12, 36);
+  // 3) Upper Gallery curving EAST (slime skirmish #2 + side branch to Secret Alcove)
+  carveRect(9, 18, 26, 25);
+  // Secret Alcove branch NORTH off Upper Gallery (sealed behind breakable cracked walls)
+  carveRect(17, 16, 19, 17);
+  carveRect(15, 10, 21, 15);
+  // Optional eastern dead-end lookout alcove off Upper Gallery for exploration flavor
+  carveRect(27, 20, 31, 23);
+  // Hall 3 switchback turning SOUTH
+  carveRect(23, 26, 26, 39);
+  // 4) Lower Central Junction (slime skirmish #3)
+  carveRect(21, 40, 35, 50);
+  // Small southern reliquary nook off Lower Central Junction
+  carveRect(27, 51, 29, 53);
+  carveRect(25, 54, 31, 57);
+  // Hall 4 twisting EAST then NORTH into the Midway Elite wing
+  carveRect(36, 44, 45, 47);
+  carveRect(42, 32, 45, 43);
+  // 5) Vanguard Vault (Midway Elite room + guard slimes)
+  carveRect(37, 20, 50, 31);
+  // Hall 5 Grand Approach winding EAST then SOUTH into the huge Demi-Boss Sanctum
+  carveRect(51, 24, 63, 26);
+  carveRect(61, 27, 63, 35);
+  // 6) Grand Sanctum Arena (MASSIVE 24x23 Demi-Boss chamber + exit portal)
+  carveRect(50, 36, 73, 58);
+
+  // Subtle carpet runners guiding through the winding corridors
+  paintRunnerV(10, 58, 22);
+  paintRunnerH(10, 24, 22);
+  paintRunnerV(24, 22, 45);
+  paintRunnerH(24, 43, 45);
+  paintRunnerV(43, 45, 25);
+  paintRunnerH(43, 62, 25);
+  paintRunnerV(62, 25, 55);
+
+  // Border walls around all carved floor tiles
   for (let y = 1; y < size - 1; y++) {
     for (let x = 1; x < size - 1; x++) {
       const idx = y * size + x;
@@ -429,8 +474,8 @@ export function createTutorialMap(): GameMap {
   }
 
   // Breakable Cracked Walls:
-  // 1) Barricade in Corridor 1 -> 2 (teaches shooting walls down)
-  // 2) Seal into Secret Treasure Alcove north of Room 2
+  // 1) Barricade in Hall 1 heading north (teaches shooting walls down)
+  // 2) Seal into Secret Treasure Alcove north of Upper Gallery
   const breakableWalls: BreakableWall[] = [];
   let nextWallId = 1;
   const addBreakableWall = (tx: number, ty: number, hp: number, hintText?: string) => {
@@ -452,42 +497,106 @@ export function createTutorialMap(): GameMap {
     });
   };
 
-  addBreakableWall(14, 22, 65);
-  addBreakableWall(14, 23, 65, 'SHOOT WALL TO BREAK');
-  addBreakableWall(14, 24, 65);
+  addBreakableWall(9, 51, 65);
+  addBreakableWall(10, 51, 65, 'SHOOT WALL TO BREAK');
+  addBreakableWall(11, 51, 65);
 
-  addBreakableWall(19, 16, 80);
-  addBreakableWall(20, 16, 80, 'SECRET ALCOVE');
-  addBreakableWall(21, 16, 80);
+  addBreakableWall(17, 17, 80);
+  addBreakableWall(18, 17, 80, 'SECRET TREASURE');
+  addBreakableWall(19, 17, 80);
 
   const worldChests: WorldChest[] = [
     {
       id: 9001,
       mapId: 'TUTORIAL',
       zone: 'TUTORIAL',
-      x: 20.5 * TILE_SIZE,
-      y: 11.5 * TILE_SIZE,
+      x: 18.5 * TILE_SIZE,
+      y: 12.5 * TILE_SIZE,
       kind: 'world',
-      minGold: 15,
-      maxGold: 30,
+      minGold: 25,
+      maxGold: 45,
       opened: false,
       respawnAtMs: 0,
-      label: 'Hidden Tutorial Strongbox',
+      label: 'Hidden Gold Treasure Chest',
     },
   ];
 
-  // Decorative cover pillars in Room 2 and Room 3
-  const pillars = [
-    [18, 20],
-    [18, 26],
+  // Decorative cover pillars & braziers throughout the winding halls & massive Sanctum
+  const pillars: [number, number][] = [
+    // West Hall
+    [8, 40],
+    [14, 40],
+    [8, 46],
+    [14, 46],
+    // Upper Gallery
+    [13, 20],
     [22, 20],
-    [22, 26],
-    [32, 19],
-    [32, 27],
+    // Lookout & Reliquary flavor rocks
+    [30, 21],
+    [26, 56],
+    [30, 56],
+    // Lower Central Junction
+    [24, 42],
+    [32, 42],
+    [24, 48],
+    [32, 48],
+    // Vanguard Vault (Midway Elite)
+    [39, 22],
+    [48, 22],
+    [39, 29],
+    [48, 29],
+    // Grand Sanctum Arena (Demi-Boss cover ring)
+    [54, 40],
+    [69, 40],
+    [54, 53],
+    [69, 53],
+    [56, 46],
+    [67, 46],
+    [58, 40],
+    [66, 40],
   ];
   for (const [px, py] of pillars) {
     props.push({ x: px, y: py, spriteId: 'prop_rock', solid: true, radius: 12 });
     solid[py * size + px] = 1;
+  }
+
+  // Sanctum flanking braziers for dramatic demi-boss atmosphere
+  const braziers: [number, number][] = [
+    [59, 37],
+    [65, 37],
+    [59, 55],
+    [64, 55],
+    [52, 46],
+    [71, 46],
+  ];
+  for (const [bx, by] of braziers) {
+    props.push({ x: bx, y: by, spriteId: 'prop_brazier', solid: true, radius: 11 });
+    solid[by * size + bx] = 1;
+  }
+
+  const npcs: WorldNpc[] = [
+    {
+      id: 'npc_tutorial_guide',
+      name: 'Elder Rowan',
+      title: 'REALM GUIDE',
+      x: 11.5 * TILE_SIZE,
+      y: 55.5 * TILE_SIZE,
+      spriteId: 'npc_quest_guide',
+      actionId: 'quest_tutorial_start',
+      prompt: 'Press [F] or Click to Speak with Elder Rowan',
+      accentColor: '#facc15',
+      questId: 'tutorial_awakening',
+    },
+  ];
+
+  // Seal the Grand Sanctum Demi-Boss entrance (Hall 5 -> Arena at y=35, x=61..63) until all other foes are slain
+  const arenaGateTiles: { tx: number; ty: number }[] = [
+    { tx: 61, ty: 35 },
+    { tx: 62, ty: 35 },
+    { tx: 63, ty: 35 },
+  ];
+  for (const gt of arenaGateTiles) {
+    solid[gt.ty * size + gt.tx] = 1;
   }
 
   return {
@@ -499,16 +608,17 @@ export function createTutorialMap(): GameMap {
     explored,
     props,
     propIndex: buildPropIndex(size, props),
-    portalX: 39.5 * TILE_SIZE,
-    portalY: 23.5 * TILE_SIZE,
+    portalX: 61.5 * TILE_SIZE,
+    portalY: 55.5 * TILE_SIZE,
     extraPortals: [],
-    npcs: [],
-    spawnX: 9.0 * TILE_SIZE,
-    spawnY: 23.5 * TILE_SIZE,
+    npcs,
+    spawnX: 8.5 * TILE_SIZE,
+    spawnY: 58.5 * TILE_SIZE,
     fountains: [],
     fortresses: [],
     worldChests,
     breakableWalls,
+    arenaGateTiles,
   };
 }
 
@@ -708,6 +818,8 @@ export function createNexusMap(): GameMap {
         (x >= cx - 5 && x <= cx - 2 && y >= cy && y <= cy + 2) ||
         // Hall of Legends Leaderboard Plaza Pad (Opposite Quick-Sell Shop)
         (x >= cx + 2 && x <= cx + 5 && y >= cy && y <= cy + 2) ||
+        // Commander Vael Quest Post Dais (south of Southern Wing carpet, spaced clear of Quick-Sell)
+        (x >= cx - 4 && x <= cx - 2 && y >= cy + 7 && y <= cy + 9) ||
         // West Royal Bank Entrance Dais Apron
         (x >= cx - 15 && x <= cx - 11 && y >= cy - 1 && y <= cy + 2)
       ) {
@@ -910,6 +1022,18 @@ export function createNexusMap(): GameMap {
       actionId: 'leaderboard',
       prompt: 'Press [F] or Click to View Realms Leaderboard',
       accentColor: '#facc15',
+    },
+    {
+      id: 'npc_quest_commander',
+      name: 'Commander Vael',
+      title: 'NEXUS COMMANDER',
+      x: (cx - 3.0) * TILE_SIZE,
+      y: (cy + 8.0) * TILE_SIZE,
+      spriteId: 'npc_quest_commander',
+      actionId: 'quest_nexus_turnin',
+      prompt: 'Press [F] or Click to Speak with Commander Vael',
+      accentColor: '#facc15',
+      questId: 'tutorial_awakening',
     },
   ];
 
@@ -1944,7 +2068,8 @@ export function createRealmMap(seed = Math.floor(Math.random() * 100000)): GameM
     }
   }
 
-  // Place massive World Boss Gate right on the southern Beach coast east of spawn
+  // Place 3 distinct World Boss Gates in different areas of the Realm:
+  // 1) Abyssal Kraken Gate — Southern Beach Coast (east of spawn)
   let gateTx = Math.min(size - 20, spawnTileX + 16);
   let gateTy = spawnTileY;
   for (let ty = spawnTileY + 18; ty >= spawnTileY - 24; ty--) {
@@ -1954,35 +2079,89 @@ export function createRealmMap(seed = Math.floor(Math.random() * 100000)): GameM
       break;
     }
   }
-  // Ensure a spacious cleared sandy plaza around the World Boss Gate
-  for (let oy = -5; oy <= 5; oy++) {
-    for (let ox = -6; ox <= 6; ox++) {
-      const tx = gateTx + ox;
-      const ty = gateTy + oy;
-      if (tx < 5 || ty < 5 || tx >= size - 5 || ty >= size - 5) continue;
-      const idx = ty * size + tx;
-      if (oy <= 3) {
-        tiles[idx] = TileKind.SAND;
-        biomes[idx] = 1;
+
+  // Helper to locate a walkable tile inside a target biome near a preferred anchor
+  const findBiomeGateTile = (
+    targetBiome: number,
+    prefX: number,
+    prefY: number
+  ): { tx: number; ty: number } => {
+    const sx = Math.max(20, Math.min(size - 20, Math.floor(prefX)));
+    const sy = Math.max(20, Math.min(size - 20, Math.floor(prefY)));
+    for (let r = 0; r <= 120; r += 3) {
+      for (let angIdx = 0; angIdx < 16; angIdx++) {
+        const a = (angIdx / 16) * Math.PI * 2;
+        const tx = Math.max(16, Math.min(size - 16, Math.round(sx + Math.cos(a) * r)));
+        const ty = Math.max(16, Math.min(size - 16, Math.round(sy + Math.sin(a) * r)));
+        const b = biomes[ty * size + tx];
+        const t = tiles[ty * size + tx];
+        if (b === targetBiome && t !== TileKind.WATER && t !== TileKind.GODLAND_LAVA) {
+          return { tx, ty };
+        }
+      }
+    }
+    return { tx: sx, ty: sy };
+  };
+
+  // 2) Iron Golem Colosseum Gate — North-East Highlands stone plateau
+  const golemAnchor = findBiomeGateTile(3, cx + maxRadius * 0.34, cy - maxRadius * 0.24);
+  // 3) Giant Spider Lair Gate — West Lowlands forest clearing
+  const spiderAnchor = findBiomeGateTile(2, cx - maxRadius * 0.56, cy + maxRadius * 0.14);
+
+  const carveGatePlaza = (
+    gx: number,
+    gy: number,
+    floorTile: TileKind,
+    biomeCode: number,
+    onlyTopHalf = false
+  ) => {
+    for (let oy = -5; oy <= 5; oy++) {
+      for (let ox = -6; ox <= 6; ox++) {
+        if (onlyTopHalf && oy > 3) continue;
+        const tx = gx + ox;
+        const ty = gy + oy;
+        if (tx < 5 || ty < 5 || tx >= size - 5 || ty >= size - 5) continue;
+        const idx = ty * size + tx;
+        tiles[idx] = floorTile;
+        biomes[idx] = biomeCode;
         solid[idx] = 0;
       }
     }
-  }
-  // Clear solid props inside the World Boss Gate plaza
-  const plazaProps = filteredProps.filter(
-    (p) => Math.abs(p.x - gateTx) > 6 || Math.abs(p.y - gateTy) > 5
-  );
-  // Decorative sandstone approach braziers flanking the Beach Gate entrance
-  const gateBraziers: [number, number][] = [
-    [gateTx - 4, gateTy + 2],
-    [gateTx + 4, gateTy + 2],
-    [gateTx - 4, gateTy - 1],
-    [gateTx + 4, gateTy - 1],
-  ];
-  for (const [bx, by] of gateBraziers) {
-    plazaProps.push({ x: bx, y: by, spriteId: 'prop_hell_brazier', solid: true, radius: 11 });
-    solid[by * size + bx] = 1;
-  }
+  };
+
+  carveGatePlaza(gateTx, gateTy, TileKind.SAND, 1, true);
+  carveGatePlaza(golemAnchor.tx, golemAnchor.ty, TileKind.HIGHLAND_STONE, 3, false);
+  carveGatePlaza(spiderAnchor.tx, spiderAnchor.ty, TileKind.LOWLAND_PATH, 2, false);
+
+  // Clear solid props inside all 3 World Boss Gate plazas
+  const isInsideAnyGatePlaza = (px: number, py: number) =>
+    (Math.abs(px - gateTx) <= 6 && Math.abs(py - gateTy) <= 5) ||
+    (Math.abs(px - golemAnchor.tx) <= 6 && Math.abs(py - golemAnchor.ty) <= 5) ||
+    (Math.abs(px - spiderAnchor.tx) <= 6 && Math.abs(py - spiderAnchor.ty) <= 5);
+
+  const plazaProps = filteredProps.filter((p) => !isInsideAnyGatePlaza(p.x, p.y));
+
+  // Decorative approach braziers / pillars flanking each of the 3 World Boss Gates
+  const addGateFlanks = (gx: number, gy: number, spriteId: string) => {
+    const coords: [number, number][] = [
+      [gx - 4, gy + 2],
+      [gx + 4, gy + 2],
+      [gx - 4, gy - 1],
+      [gx + 4, gy - 1],
+    ];
+    for (const [bx, by] of coords) {
+      if (bx < 3 || by < 3 || bx >= size - 3 || by >= size - 3) continue;
+      plazaProps.push({ x: bx, y: by, spriteId, solid: true, radius: 11 });
+      solid[by * size + bx] = 1;
+    }
+  };
+  addGateFlanks(gateTx, gateTy, 'prop_hell_brazier');
+  addGateFlanks(golemAnchor.tx, golemAnchor.ty, 'prop_brazier');
+  addGateFlanks(spiderAnchor.tx, spiderAnchor.ty, 'prop_obsidian');
+
+  const krakenGatePos = { x: (gateTx + 0.5) * TILE_SIZE, y: (gateTy + 0.5) * TILE_SIZE };
+  const golemGatePos = { x: (golemAnchor.tx + 0.5) * TILE_SIZE, y: (golemAnchor.ty + 0.5) * TILE_SIZE };
+  const spiderGatePos = { x: (spiderAnchor.tx + 0.5) * TILE_SIZE, y: (spiderAnchor.ty + 0.5) * TILE_SIZE };
 
   return {
     id: 'REALM',
@@ -2004,14 +2183,41 @@ export function createRealmMap(seed = Math.floor(Math.random() * 100000)): GameM
     dungeonDoors,
     worldChests,
     worldNodes,
-    worldBossGate: {
-      x: (gateTx + 0.5) * TILE_SIZE,
-      y: (gateTy + 0.5) * TILE_SIZE,
+    worldBossGate: krakenGatePos,
+    worldBossGates: {
+      kraken: {
+        ...krakenGatePos,
+        label: 'Abyssal Kraken Gate',
+        arenaName: 'Abyssal Bridge',
+        biomeName: 'Beach',
+      },
+      iron_golem: {
+        ...golemGatePos,
+        label: 'Iron Colosseum Gate',
+        arenaName: 'Iron Colosseum',
+        biomeName: 'Highlands',
+      },
+      giant_spider: {
+        ...spiderGatePos,
+        label: 'Spider Lair Gate',
+        arenaName: 'Spider Lair',
+        biomeName: 'Lowlands',
+      },
     },
   };
 }
 
-export function createWorldBossMap(): GameMap {
+export function createWorldBossMap(bossId: WorldBossId = 'kraken'): GameMap {
+  if (bossId === 'iron_golem') {
+    return createGolemColosseumMap();
+  }
+  if (bossId === 'giant_spider') {
+    return createSpiderLairMap();
+  }
+  return createKrakenBossMap();
+}
+
+function createKrakenBossMap(): GameMap {
   const size = 110;
   const tiles = new Uint8Array(size * size);
   const biomes = new Uint8Array(size * size);
@@ -2142,6 +2348,7 @@ export function createWorldBossMap(): GameMap {
 
   return {
     id: 'WORLD_BOSS',
+    worldBossId: 'kraken',
     size,
     tiles,
     biomes,
@@ -2151,6 +2358,315 @@ export function createWorldBossMap(): GameMap {
     propIndex: buildPropIndex(size, props),
     portalX: (55 + 0.5) * TILE_SIZE,
     portalY: (99.5 + 0.5) * TILE_SIZE, // Return-to-Realm exit portal at south dock
+    extraPortals: [],
+    npcs: [],
+    spawnX: (55 + 0.5) * TILE_SIZE,
+    spawnY: (96.5 + 0.5) * TILE_SIZE,
+    fountains: [],
+    fortresses: [],
+    bossChestTile: { x: (acx + 0.5) * TILE_SIZE, y: (acy + 0.5) * TILE_SIZE },
+    arenaGateTiles,
+    dungeonSpawns,
+  };
+}
+
+export function createGolemColosseumMap(): GameMap {
+  const size = 110;
+  const tiles = new Uint8Array(size * size);
+  const biomes = new Uint8Array(size * size);
+  const solid = new Uint8Array(size * size);
+  const explored = new Uint8Array(size * size);
+  const props: WorldProp[] = [];
+  const dungeonSpawns: DungeonSpawnPoint[] = [];
+  const arenaGateTiles: { tx: number; ty: number }[] = [];
+
+  // Surrounding stone colosseum amphitheater backdrop
+  tiles.fill(TileKind.VOID);
+  biomes.fill(3);
+  solid.fill(1);
+  explored.fill(1);
+
+  // 1. South Triumphal Entry Plaza (y = 92..101)
+  for (let y = 92; y <= 101; y++) {
+    for (let x = 49; x <= 61; x++) {
+      const idx = y * size + x;
+      const isEdge = x === 49 || x === 61 || y === 101;
+      tiles[idx] = isEdge ? TileKind.FORTRESS_WALL : TileKind.HIGHLAND_STONE;
+      solid[idx] = isEdge ? 1 : 0;
+    }
+  }
+  props.push({ x: 51, y: 94, spriteId: 'prop_brazier', solid: true, radius: 10 });
+  solid[94 * size + 51] = 1;
+  props.push({ x: 59, y: 94, spriteId: 'prop_brazier', solid: true, radius: 10 });
+  solid[94 * size + 59] = 1;
+
+  // 2. Grand Colosseum Causeway Corridor (y = 49..91)
+  for (let y = 49; y <= 91; y++) {
+    for (let x = 50; x <= 60; x++) {
+      const idx = y * size + x;
+      if (x === 50 || x === 60) {
+        tiles[idx] = TileKind.FORTRESS_WALL;
+        solid[idx] = 1;
+      } else if (x === 55) {
+        tiles[idx] = TileKind.NEXUS_CARPET;
+        solid[idx] = 0;
+      } else {
+        tiles[idx] = (x + y) % 2 === 0 ? TileKind.HIGHLAND_STONE : TileKind.SAND;
+        solid[idx] = 0;
+      }
+    }
+    if (y % 6 === 0 && y > 51 && y < 90) {
+      props.push({ x: 51, y, spriteId: 'prop_brazier', solid: true, radius: 8 });
+      solid[y * size + 51] = 1;
+      props.push({ x: 59, y, spriteId: 'prop_brazier', solid: true, radius: 8 });
+      solid[y * size + 59] = 1;
+    }
+  }
+
+  // Approach vanguard (Iron Golem Sentinels guarding the Colosseum tunnel)
+  const vanguardYs = [84, 76, 68, 60];
+  vanguardYs.forEach((sy, i) => {
+    const sx = i % 2 === 0 ? 53 : 57;
+    dungeonSpawns.push({
+      roomIndex: 1,
+      x: (sx + 0.5) * TILE_SIZE,
+      y: (sy + 0.5) * TILE_SIZE,
+      isBoss: false,
+    });
+  });
+
+  // 3. Massive Oval Roman Colosseum Arena centered at (55, 29)
+  const acx = 55;
+  const acy = 29;
+  for (let y = acy - 23; y <= acy + 23; y++) {
+    for (let x = acx - 25; x <= acx + 25; x++) {
+      const nx = (x - acx) / 20.0;
+      const ny = (y - acy) / 17.5;
+      const edist = Math.hypot(nx, ny);
+      const idx = y * size + x;
+      if (edist <= 0.19) {
+        tiles[idx] = TileKind.FORTRESS_ALTAR;
+        biomes[idx] = 3;
+        solid[idx] = 0;
+      } else if (edist <= 0.34) {
+        tiles[idx] = TileKind.NEXUS_DAIS;
+        biomes[idx] = 3;
+        solid[idx] = 0;
+      } else if (edist <= 0.91) {
+        // Sandy fighting pit with inlaid stone cardinal stripes
+        const isStripe = Math.abs(x - acx) <= 1 || Math.abs(y - acy) <= 1;
+        tiles[idx] = isStripe
+          ? TileKind.HIGHLAND_STONE
+          : edist > 0.78 && (x + y) % 2 === 0
+          ? TileKind.HIGHLAND_STONE
+          : TileKind.SAND;
+        biomes[idx] = 3;
+        solid[idx] = 0;
+      } else if (edist <= 1.04) {
+        // Inner colonnade arena wall
+        tiles[idx] = TileKind.FORTRESS_WALL;
+        biomes[idx] = 3;
+        solid[idx] = 1;
+      } else if (edist <= 1.18) {
+        // Elevated stone tiered spectator seating ring
+        tiles[idx] = (Math.floor(edist * 14) % 2 === 0) ? TileKind.NEXUS_BORDER : TileKind.HIGHLAND_STONE;
+        biomes[idx] = 3;
+        solid[idx] = 1;
+      }
+    }
+  }
+
+  // Ring of golden colosseum braziers around the sandy pit perimeter
+  for (let i = 0; i < 10; i++) {
+    const ang = (i * Math.PI * 2) / 10 + Math.PI / 10;
+    const bx = Math.round(acx + Math.cos(ang) * 16.5);
+    const by = Math.round(acy + Math.sin(ang) * 14.0);
+    props.push({ x: bx, y: by, spriteId: 'prop_hell_brazier', solid: true, radius: 10 });
+    solid[by * size + bx] = 1;
+  }
+
+  // 4. Carve Gatehouse Portcullis connecting tunnel (y=49) into Colosseum floor (y=45..48)
+  for (let y = 44; y <= 49; y++) {
+    for (let x = 52; x <= 58; x++) {
+      const idx = y * size + x;
+      tiles[idx] = y === 48 ? TileKind.NEXUS_DAIS : TileKind.HIGHLAND_STONE;
+      solid[idx] = 0;
+      if (y === 48) arenaGateTiles.push({ tx: x, ty: y });
+    }
+    for (const tx of [49, 50, 51, 59, 60, 61]) {
+      if (y >= 46 && y <= 48) {
+        tiles[y * size + tx] = TileKind.FORTRESS_WALL;
+        solid[y * size + tx] = 1;
+      }
+    }
+  }
+
+  return {
+    id: 'WORLD_BOSS',
+    worldBossId: 'iron_golem',
+    size,
+    tiles,
+    biomes,
+    solid,
+    explored,
+    props,
+    propIndex: buildPropIndex(size, props),
+    portalX: (55 + 0.5) * TILE_SIZE,
+    portalY: (99.5 + 0.5) * TILE_SIZE,
+    extraPortals: [],
+    npcs: [],
+    spawnX: (55 + 0.5) * TILE_SIZE,
+    spawnY: (96.5 + 0.5) * TILE_SIZE,
+    fountains: [],
+    fortresses: [],
+    bossChestTile: { x: (acx + 0.5) * TILE_SIZE, y: (acy + 0.5) * TILE_SIZE },
+    arenaGateTiles,
+    dungeonSpawns,
+  };
+}
+
+export function createSpiderLairMap(): GameMap {
+  const size = 110;
+  const tiles = new Uint8Array(size * size);
+  const biomes = new Uint8Array(size * size);
+  const solid = new Uint8Array(size * size);
+  const explored = new Uint8Array(size * size);
+  const props: WorldProp[] = [];
+  const dungeonSpawns: DungeonSpawnPoint[] = [];
+  const arenaGateTiles: { tx: number; ty: number }[] = [];
+
+  // Deep dark cavern walls around the Spider Lair
+  tiles.fill(TileKind.VOID);
+  biomes.fill(2);
+  solid.fill(1);
+  explored.fill(1);
+
+  // 1. South Cavern Mouth Entry (y = 92..101)
+  for (let y = 92; y <= 101; y++) {
+    for (let x = 49; x <= 61; x++) {
+      const idx = y * size + x;
+      const isEdge = x === 49 || x === 61 || y === 101;
+      tiles[idx] = isEdge ? TileKind.FORTRESS_WALL : TileKind.FORTRESS_FLOOR;
+      solid[idx] = isEdge ? 1 : 0;
+    }
+  }
+  props.push({ x: 51, y: 94, spriteId: 'prop_obsidian', solid: true, radius: 10 });
+  solid[94 * size + 51] = 1;
+  props.push({ x: 59, y: 94, spriteId: 'prop_obsidian', solid: true, radius: 10 });
+  solid[94 * size + 59] = 1;
+
+  // 2. Winding Web-Strewn Cavern Tunnel leading north to the Brood Lair (y = 49..91)
+  for (let y = 49; y <= 91; y++) {
+    const sway = Math.round(Math.sin(y * 0.22) * 1.4);
+    for (let x = 51; x <= 59; x++) {
+      const idx = y * size + x;
+      if (x === 51 || x === 59) {
+        tiles[idx] = TileKind.FORTRESS_WALL;
+        solid[idx] = 1;
+      } else {
+        tiles[idx] =
+          (x + y + sway) % 3 === 0 ? TileKind.GODLAND_ASH : TileKind.FORTRESS_FLOOR;
+        solid[idx] = 0;
+      }
+    }
+    if (y % 7 === 0 && y > 51 && y < 90) {
+      props.push({ x: 52, y, spriteId: 'prop_obsidian', solid: true, radius: 8 });
+      solid[y * size + 52] = 1;
+      props.push({ x: 58, y, spriteId: 'prop_obsidian', solid: true, radius: 8 });
+      solid[y * size + 58] = 1;
+    }
+  }
+
+  // Brood spiderlings patrolling the lair approach tunnel
+  const tunnelYs = [86, 81, 76, 71, 66, 61, 56];
+  tunnelYs.forEach((sy, i) => {
+    const sx = i % 2 === 0 ? 54 : 56.5;
+    dungeonSpawns.push({
+      roomIndex: 1,
+      x: (sx + 0.5) * TILE_SIZE,
+      y: (sy + 0.5) * TILE_SIZE,
+      isBoss: false,
+    });
+  });
+
+  // 3. Sprawling Cavernous Spider Lair Chamber centered at (55, 29)
+  const acx = 55;
+  const acy = 29;
+  for (let y = acy - 22; y <= acy + 22; y++) {
+    for (let x = acx - 22; x <= acx + 22; x++) {
+      const dx = x - acx;
+      const dy = y - acy;
+      const ang = Math.atan2(dy, dx);
+      // Organic 6-lobed web cavern shape
+      const lobe = 1 + Math.cos(ang * 6) * 0.08 + Math.sin(ang * 3) * 0.04;
+      const dist = Math.hypot(dx, dy) / lobe;
+      const idx = y * size + x;
+      if (dist <= 3.6) {
+        tiles[idx] = TileKind.FORTRESS_ALTAR;
+        biomes[idx] = 2;
+        solid[idx] = 0;
+      } else if (dist <= 17.5) {
+        // Dark cavern stone with faint mossy webbing veins
+        const isWebSpoke =
+          Math.abs(Math.sin(ang * 4)) < 0.08 || (Math.floor(dist) % 5 === 0 && dist > 6);
+        tiles[idx] = isWebSpoke ? TileKind.GODLAND_ASH : TileKind.FORTRESS_FLOOR;
+        biomes[idx] = 2;
+        solid[idx] = 0;
+      } else if (dist <= 19.6) {
+        tiles[idx] = TileKind.FORTRESS_WALL;
+        biomes[idx] = 2;
+        solid[idx] = 1;
+      }
+    }
+  }
+
+  // 4 organic stone stalagmite pillars offering tactical cover inside the Spider Lair
+  for (let i = 0; i < 4; i++) {
+    const ang = (i * Math.PI) / 2 + Math.PI / 4;
+    const px = Math.round(acx + Math.cos(ang) * 10.5);
+    const py = Math.round(acy + Math.sin(ang) * 10.5);
+    props.push({ x: px, y: py, spriteId: 'prop_obsidian', solid: true, radius: 13 });
+    solid[py * size + px] = 1;
+  }
+  // Eerie rim torches marking the brood alcoves
+  for (let i = 0; i < 6; i++) {
+    const ang = (i * Math.PI * 2) / 6;
+    const bx = Math.round(acx + Math.cos(ang) * 15.8);
+    const by = Math.round(acy + Math.sin(ang) * 15.8);
+    if (solid[by * size + bx] === 0) {
+      props.push({ x: bx, y: by, spriteId: 'prop_brazier', solid: true, radius: 9 });
+      solid[by * size + bx] = 1;
+    }
+  }
+
+  // 4. Carve Spider Lair Entry Gate (y = 45..49)
+  for (let y = 45; y <= 49; y++) {
+    for (let x = 52; x <= 58; x++) {
+      const idx = y * size + x;
+      tiles[idx] = y === 48 ? TileKind.GODLAND_ASH : TileKind.FORTRESS_FLOOR;
+      solid[idx] = 0;
+      if (y === 48) arenaGateTiles.push({ tx: x, ty: y });
+    }
+    for (const tx of [49, 50, 51, 59, 60, 61]) {
+      if (y >= 47 && y <= 48) {
+        tiles[y * size + tx] = TileKind.FORTRESS_WALL;
+        solid[y * size + tx] = 1;
+      }
+    }
+  }
+
+  return {
+    id: 'WORLD_BOSS',
+    worldBossId: 'giant_spider',
+    size,
+    tiles,
+    biomes,
+    solid,
+    explored,
+    props,
+    propIndex: buildPropIndex(size, props),
+    portalX: (55 + 0.5) * TILE_SIZE,
+    portalY: (99.5 + 0.5) * TILE_SIZE,
     extraPortals: [],
     npcs: [],
     spawnX: (55 + 0.5) * TILE_SIZE,

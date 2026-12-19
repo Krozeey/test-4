@@ -25,6 +25,7 @@ function tierColor(tier: string): string {
   if (tier === 'MR') return 'text-fuchsia-300';
   if (tier === 'UR' || tier === 'UT') return 'text-cyan-300';
   if (tier === 'R') return 'text-emerald-300';
+  if (tier === 'GOLD') return 'text-yellow-300';
   if (tier === 'KEY') return 'text-amber-300';
   if (tier === 'T8') return 'text-pink-300';
   if (tier === 'T7') return 'text-red-300';
@@ -87,6 +88,13 @@ export const QuickSellModal: React.FC<QuickSellModalProps> = ({
       setStatusMsg({
         kind: 'err',
         text: 'Pet Eggs cannot be sold — hatch them in your Pet Sanctuary!',
+      });
+      return;
+    }
+    if (inventory[idx]?.goldMin !== undefined) {
+      setStatusMsg({
+        kind: 'err',
+        text: 'Open Gold Sacks directly from your inventory for Mystery Gold!',
       });
       return;
     }

@@ -92,6 +92,8 @@ export interface ItemDefinition {
   healMp?: number;
   permanentStat?: keyof CharacterStats;
   permanentAmount?: number;
+  goldMin?: number;
+  goldMax?: number;
   fameBonus?: number;
   goldValue?: number;
   isPetEgg?: boolean;
@@ -108,6 +110,7 @@ export interface EquipmentLoadout {
 
 export type EnemyKind =
   | 'slime'
+  | 'tutorial_elite'
   | 'tutorial_boss'
   | 'pirate'
   | 'crab'
@@ -132,6 +135,10 @@ export type EnemyKind =
   | 'raid_crimson_overlord'
   | 'mini_octopus'
   | 'world_boss_kraken'
+  | 'world_boss_golem'
+  | 'golem_minion'
+  | 'world_boss_spider'
+  | 'spider_minion'
   | 'dummy';
 
 export interface EnemyEntity {
@@ -166,6 +173,10 @@ export interface EnemyEntity {
   dungeonId?: MapId;
   dmgScale?: number;
   isDummy?: boolean;
+  castPhase?: 'idle' | 'windup' | 'throw';
+  castTimer?: number;
+  castDuration?: number;
+  castTargetAngle?: number;
 }
 
 export interface WorldChest {
@@ -223,7 +234,7 @@ export interface GroundTelegraph {
   duration: number;
   damage: number;
   color: string;
-  kind: 'meteor' | 'shockwave' | 'poison' | 'void' | 'tentacle';
+  kind: 'meteor' | 'shockwave' | 'poison' | 'void' | 'tentacle' | 'web' | 'anvil' | 'slam' | 'colosseum_slam';
   burstCount?: number;
   burstSpeed?: number;
   sourceName?: string;
@@ -263,10 +274,12 @@ export interface ProjectileEntity {
   bombFuse?: number;
   bombSubDmg?: number;
   isHazardBomb?: boolean;
-  hazardKind?: 'fire' | 'poison' | 'void';
+  hazardKind?: 'fire' | 'poison' | 'void' | 'web';
   hazardRadius?: number;
   hazardDuration?: number;
   hazardDamage?: number;
+  isWeb?: boolean;
+  slowDuration?: number;
   visualOnly?: boolean;
   sourceName?: string;
 }
@@ -312,6 +325,18 @@ export interface GraveMarker {
   name: string;
 }
 
+export interface QuestRecord {
+  questId: string;
+  progress: Record<string, number>;
+  acceptedAtMs: number;
+}
+
+export interface CharacterQuestState {
+  active: QuestRecord[];
+  completedIds: string[];
+  repeatCount?: number;
+}
+
 export interface SavedCharacter {
   id: string;
   username: string;
@@ -338,6 +363,7 @@ export interface SavedCharacter {
   mpPotions: number;
   famePenalty?: number;
   prestiged?: boolean;
+  questState?: CharacterQuestState;
   createdAt: number;
 }
 
@@ -359,6 +385,8 @@ export type MapId =
   | 'RAID_CITADEL'
   | 'WORLD_BOSS';
 
+export type WorldBossId = 'kraken' | 'iron_golem' | 'giant_spider';
+
 export type WorldBossPhase =
   | 'COUNTDOWN'
   | 'GATE_WAIT'
@@ -367,17 +395,51 @@ export type WorldBossPhase =
   | 'FIGHT_NORMAL'
   | 'FIGHT_DAZED'
   | 'FIGHT_SUBMERGED'
+  | 'FIGHT_SHIELDED'
+  | 'FIGHT_ENRAGED'
   | 'DEFEATED';
 
 export interface WorldBossScheduleState {
   overrideMode?: 'AUTO' | 'GATE_WAIT' | 'BRIDGE_OPEN' | 'ARENA_COUNTDOWN';
+  activeBossId?: WorldBossId;
+  lastCycleKey?: string;
+  cycleKey?: string;
   phaseStartedAtMs?: number;
   phaseEndsAtMs?: number;
+  arenaLocked?: boolean;
+  arenaCountdownEndsAtMs?: number;
+  bossSpawned?: boolean;
+  bossDefeated?: boolean;
+  bossHp?: number;
+  bossMaxHp?: number;
+  bossPhaseState?: string;
+  minionAliveCount?: number;
+  defeatedMinionIds?: number[];
+  entranceClosed?: boolean;
+  entranceClosesAtMs?: number;
+  arenaOpensAtMs?: number;
+  arenaLocksAtMs?: number;
+  arenaStage?: 'minions' | 'waiting_to_open' | 'open_rush' | 'locked';
+  arenaPlayerCount?: number;
   updatedAtMs?: number;
+}
+
+export interface SharedInstanceState {
+  mapId: MapId;
+  seed: number;
+  instanceId: string;
+  bossHp?: number;
+  bossMaxHp?: number;
+  bossDefeated?: boolean;
+  chestOpened?: boolean;
+  defeatedEnemyIds?: number[];
+  exitPortal?: { x: number; y: number } | null;
+  updatedAtMs: number;
 }
 
 export interface WorldBossHudState {
   phase: WorldBossPhase;
+  activeBossId?: WorldBossId;
   timerLabel: string;
   secondsRemaining: number;
   gateOpen: boolean;
@@ -389,6 +451,7 @@ export interface WorldBossHudState {
   arenaCountdownSec: number;
   dazedRemainingSec: number;
   miniOctopusesLeft: number;
+  minionStatusLabel?: string;
 }
 
 export interface NearbyInteractable {
@@ -436,11 +499,15 @@ export interface HudSnapshot {
   tutorialCleared: boolean;
   tutorialHint: string;
   cloaked: boolean;
+  webbed?: boolean;
+  poisoned?: boolean;
+  poisonSeconds?: number;
   prestiged?: boolean;
   remoteVitals: RemotePlayerVitals[];
   worldBoss: WorldBossHudState;
   keyPouch: (ItemDefinition | null)[];
   equippedPetId: string | null;
+  questState: CharacterQuestState;
 }
 
 export interface RemotePlayerVitals {
@@ -595,7 +662,7 @@ export interface FloorHazardZone {
   y: number;
   radius: number;
   damage: number;
-  kind: 'fire' | 'poison' | 'void';
+  kind: 'fire' | 'poison' | 'void' | 'web';
   color: string;
   age: number;
   maxAge: number;
@@ -669,13 +736,42 @@ export type WorldSyncEvent =
   | {
       kind: 'world_event';
       type: 'world_boss_sync';
-      action: 'arena_lock' | 'boss_damage' | 'mini_kill' | 'phase_change' | 'reset';
+      action:
+        | 'arena_lock'
+        | 'boss_spawn'
+        | 'boss_defeated'
+        | 'boss_damage'
+        | 'minion_damage'
+        | 'mini_kill'
+        | 'minion_wave'
+        | 'phase_change'
+        | 'rotate_boss'
+        | 'reset';
       uid?: string;
+      bossId?: WorldBossId;
+      cycleKey?: string;
       damage?: number;
       bossHp?: number;
+      bossMaxHp?: number;
       enemyId?: number;
-      bossPhase?: WorldBossPhase;
+      enemyHp?: number;
+      minionIds?: number[];
+      bossPhase?: WorldBossPhase | string;
       arenaCountdownSec?: number;
+      arenaPlayerCount?: number;
+    }
+  | {
+      kind: 'world_event';
+      type: 'instance_sync';
+      mapId: MapId;
+      action: 'open' | 'enemy_damage' | 'enemy_kill' | 'boss_defeated' | 'chest_opened' | 'reset';
+      uid?: string;
+      instanceId?: string;
+      seed?: number;
+      enemyId?: number;
+      hp?: number;
+      maxHp?: number;
+      exitPortal?: { x: number; y: number } | null;
     };
 
 export interface FriendEntry {
@@ -724,7 +820,7 @@ export interface GroupInvite {
 }
 
 export type ChatTab = 'world' | 'game' | 'party' | 'raid' | 'trade';
-export type ChatChannel = ChatTab | 'announcement';
+export type ChatChannel = ChatTab | 'announcement' | 'collection';
 
 export interface FriendRequest {
   id: string;

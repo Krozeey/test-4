@@ -10,6 +10,7 @@ import {
   Sparkles,
   Star,
   Swords,
+  UserMinus,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -43,6 +44,8 @@ interface GroupUnitFramesProps {
   onTeleportMember: (member: GroupMember) => void;
   onTradeMember: (member: GroupMember) => void;
   onLeaveGroup: (group: PlayerGroup) => Promise<void>;
+  onKickMember?: (group: PlayerGroup, member: GroupMember) => Promise<void>;
+  onMakeLeader?: (group: PlayerGroup, member: GroupMember) => Promise<void>;
 }
 
 export const GroupUnitFrames: React.FC<GroupUnitFramesProps> = ({
@@ -61,6 +64,8 @@ export const GroupUnitFrames: React.FC<GroupUnitFramesProps> = ({
   onTeleportMember,
   onTradeMember,
   onLeaveGroup,
+  onKickMember,
+  onMakeLeader,
 }) => {
   const sprites = useMemo(() => getSpriteBank(), []);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -427,7 +432,7 @@ export const GroupUnitFrames: React.FC<GroupUnitFramesProps> = ({
                   <div
                     onMouseDown={(e) => e.stopPropagation()}
                     onContextMenu={(e) => e.preventDefault()}
-                    className="absolute left-full top-0 ml-1.5 z-30 w-44 bg-[#121622] border border-[#3a435e] shadow-2xl p-1 space-y-0.5"
+                    className="absolute left-full top-0 ml-1.5 z-30 w-48 bg-[#121622] border border-[#3a435e] shadow-2xl p-1 space-y-0.5"
                   >
                     {!isSelf && (
                       <button
@@ -440,6 +445,32 @@ export const GroupUnitFrames: React.FC<GroupUnitFramesProps> = ({
                       >
                         <Navigation className="w-3 h-3 text-sky-400 shrink-0" />
                         <span>Teleport to Player</span>
+                      </button>
+                    )}
+                    {!isSelf && group.leaderUid === myUid && onMakeLeader && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGroupContextKey(null);
+                          void onMakeLeader(group, { ...m, username: displayName });
+                        }}
+                        className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-amber-200 hover:bg-amber-950/70 border border-transparent hover:border-amber-500/60 cursor-pointer"
+                      >
+                        <Crown className="w-3 h-3 text-amber-400 shrink-0" />
+                        <span>{isRaid ? 'Make Raid Leader' : 'Make Party Leader'}</span>
+                      </button>
+                    )}
+                    {!isSelf && group.leaderUid === myUid && onKickMember && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGroupContextKey(null);
+                          void onKickMember(group, { ...m, username: displayName });
+                        }}
+                        className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-rose-200 hover:bg-rose-950/70 border border-transparent hover:border-rose-500/60 cursor-pointer"
+                      >
+                        <UserMinus className="w-3 h-3 text-rose-400 shrink-0" />
+                        <span>{isRaid ? 'Kick from Raid' : 'Kick from Party'}</span>
                       </button>
                     )}
                     <button

@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Crown, Megaphone, Navigation, Shield, Sparkles, Swords, UserMinus, UserPlus, X } from 'lucide-react';
+import { ArrowLeftRight, BookOpen, Crown, Megaphone, Navigation, Shield, Sparkles, Swords, UserMinus, UserPlus, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdminToolPanel } from './components/AdminToolPanel';
 import { AuctionHouseModal } from './components/AuctionHouseModal';
@@ -15,6 +15,9 @@ import { HousingModal, HousingStationTab } from './components/HousingModal';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { ProfessionHallModal } from './components/ProfessionHallModal';
 import { QuickSellModal } from './components/QuickSellModal';
+import { QuestLog } from './components/QuestLog';
+import { QuestDialogModal } from './components/QuestDialogModal';
+import { TUTORIAL_QUEST_ID } from './game/quests';
 import { SettingsModal } from './components/SettingsModal';
 import { TabPlayerListOverlay } from './components/TabPlayerListOverlay';
 import { TitleOverlay } from './components/TitleOverlay';
@@ -29,6 +32,7 @@ import {
   adminSetHousingTier,
   adminUnlockAllVip,
   auth,
+  adminResetPlayerAccount,
   blockPlayer,
   cancelTradeSession,
   claimPendingRefunds,
@@ -54,7 +58,10 @@ import {
   purchaseProfessionRecipeBookTransaction,
   registerPlayerDirectory,
   removeFriend,
+  removeOfflineGroupMember,
   resetAccountToStarter,
+  subscribeUserForceReset,
+  transferGroupLeader,
   respondToFriendRequest,
   respondToGroupInvite,
   respondToTradeRequest,
@@ -82,7 +89,9 @@ import {
   subscribeFriends,
   subscribeGlobalChat,
   subscribeGroupChat,
+  pickRandomWorldBossId,
   subscribeIncomingFriendRequests,
+  subscribeInstanceState,
   subscribeMyGroups,
   subscribeMyInvites,
   subscribeMySocialSettings,
@@ -92,9 +101,11 @@ import {
   subscribeWorldOnlinePlayers,
   syncLeaderboardEntry,
   syncMemberClassInGroup,
+  syncWorldBossLiveState,
   unblockPlayer,
   unlockOrUpgradeProfessionTransaction,
   updateCloudCharacter,
+  updateInstanceState,
   updateTradeOffer,
   updateUserProfileStats,
   updateWorldBossSchedule,
@@ -104,6 +115,8 @@ import { GameEngine } from './game/engine';
 import {
   AlchemyRecipe,
   CrateReward,
+  createDefaultProfessions,
+  createEmptyMaterials,
   getItem,
   MATERIAL_IDS,
   PROFESSION_DEFS,
@@ -112,7 +125,7 @@ import {
   professionXpForLevel,
 } from './game/items';
 import { PeerMultiplayerClient } from './game/multiplayer';
-import { getPetDef } from './game/pets';
+import { getDefaultEggOddsLabel, getPetDef } from './game/pets';
 import { MAX_CHARACTER_SLOTS } from './game/roster';
 import { getSpriteBank } from './game/sprites';
 import {
@@ -140,6 +153,7 @@ import {
   SocialSettings,
   TradeSession,
   WhisperEntry,
+  WorldBossId,
 } from './game/types';
 import { NpcActionId } from './game/world';
 
@@ -263,6 +277,7 @@ const INITIAL_HUD: HudSnapshot = {
   },
   keyPouch: [null, null, null, null],
   equippedPetId: null,
+  questState: { active: [], completedIds: [] },
 };
 
 export default function App() {
@@ -271,6 +286,7 @@ export default function App() {
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<GameEngine | null>(null);
   const multiplayerRef = useRef<PeerMultiplayerClient | null>(null);
+  const instanceUnsubRef = useRef<(() => void) | null>(null);
   const currentUserRef = useRef<User | null>(null);
 
   const [authReady, setAuthReady] = useState(false);
@@ -339,6 +355,10 @@ export default function App() {
   const [whisperTarget, setWhisperTarget] = useState<{ uid: string; username: string } | null>(null);
   const lastWhisperPeerRef = useRef<{ uid: string; username: string } | null>(null);
   const [announcementBanner, setAnnouncementBanner] = useState<ChatMessageEntry | null>(null);
+  const [collectionTickerQueue, setCollectionTickerQueue] = useState<ChatMessageEntry[]>([]);
+  const [pendingLinkItem, setPendingLinkItem] = useState<{ seq: number; item: ItemDefinition } | null>(null);
+  const linkSeqRef = useRef<number>(0);
+  const [chatFocusSignal, setChatFocusSignal] = useState<number>(0);
   const [gameLogs, setGameLogs] = useState<ChatMessageEntry[]>([]);
   const [myTrades, setMyTrades] = useState<TradeSession[]>([]);
   const myTradesRef = useRef<TradeSession[]>([]);
@@ -368,6 +388,7 @@ export default function App() {
 
   const partyGroup = useMemo(() => myGroups.find((g) => g.type === 'party') ?? null, [myGroups]);
   const raidGroup = useMemo(() => myGroups.find((g) => g.type === 'raid') ?? null, [myGroups]);
+  const offlineSinceRef = useRef<Map<string, number>>(new Map());
   const groupMemberUids = useMemo(() => {
     const ids = new Set<string>();
     for (const g of [partyGroup, raidGroup]) {
@@ -377,6 +398,53 @@ export default function App() {
     }
     return Array.from(ids);
   }, [partyGroup, raidGroup]);
+
+  // Auto-remove any party/raid member who stays offline continuously for 60 seconds
+  useEffect(() => {
+    if (!user || (!partyGroup && !raidGroup)) {
+      offlineSinceRef.current.clear();
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const onlineUids = new Set<string>([user.uid]);
+      for (const p of worldPlayersRef.current) {
+        if (p.uid && now - (p.updatedAt ?? 0) <= 45_000) {
+          onlineUids.add(p.uid);
+        }
+      }
+      const seenKeys = new Set<string>();
+      for (const g of [partyGroup, raidGroup]) {
+        if (!g) continue;
+        const onlineMembers = g.members
+          .filter((m) => onlineUids.has(m.uid))
+          .sort((a, b) => a.uid.localeCompare(b.uid));
+        const myIsCleaner =
+          g.leaderUid === user.uid ||
+          (!onlineUids.has(g.leaderUid) && onlineMembers[0]?.uid === user.uid);
+        for (const m of g.members) {
+          const key = `${g.id}:${m.uid}`;
+          seenKeys.add(key);
+          if (m.uid === user.uid || onlineUids.has(m.uid)) {
+            offlineSinceRef.current.delete(key);
+            continue;
+          }
+          const since = offlineSinceRef.current.get(key) ?? now;
+          if (!offlineSinceRef.current.has(key)) {
+            offlineSinceRef.current.set(key, now);
+          }
+          if (myIsCleaner && now - since >= 60_000) {
+            offlineSinceRef.current.delete(key);
+            void removeOfflineGroupMember(g.id, m.uid).catch(() => {});
+          }
+        }
+      }
+      for (const k of Array.from(offlineSinceRef.current.keys())) {
+        if (!seenKeys.has(k)) offlineSinceRef.current.delete(k);
+      }
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [user, partyGroup, raidGroup]);
   const blockedUidSet = useMemo(() => new Set(blocked.map((b) => b.uid)), [blocked]);
 
   const activeTrade = useMemo(() => {
@@ -439,7 +507,11 @@ export default function App() {
   const worldMessages = useMemo(
     () =>
       mergeMessages(
-        globalMessages.filter((m) => m.channel === 'world' && !blockedUidSet.has(m.senderUid)),
+        globalMessages.filter(
+          (m) =>
+            (m.channel === 'world' || m.channel === 'collection') &&
+            !blockedUidSet.has(m.senderUid)
+        ),
         true
       ),
     [globalMessages, blockedUidSet, whisperChatEntries, announcementMessages]
@@ -556,6 +628,27 @@ export default function App() {
     const t = window.setTimeout(() => setAnnouncementBanner(null), 14000);
     return () => window.clearTimeout(t);
   }, [announcementBanner]);
+
+  // Safety fallback timer so the rolling Collection Log ticker always advances even if tab is hidden
+  const activeCollectionTicker = collectionTickerQueue[0] ?? null;
+  useEffect(() => {
+    if (!activeCollectionTicker) return;
+    const t = window.setTimeout(() => {
+      setCollectionTickerQueue((prev) => prev.slice(1));
+    }, 17500);
+    return () => window.clearTimeout(t);
+  }, [activeCollectionTicker?.id]);
+
+  const handleLinkItemToChat = useCallback((item: ItemDefinition): boolean => {
+    if (activeChatTabRef.current === null) return false;
+    linkSeqRef.current += 1;
+    setPendingLinkItem({ seq: linkSeqRef.current, item });
+    return true;
+  }, []);
+
+  const handleConsumePendingLink = useCallback(() => {
+    setPendingLinkItem(null);
+  }, []);
 
   useEffect(() => {
     try {
@@ -978,6 +1071,74 @@ export default function App() {
     const unsubWorldBoss = subscribeWorldBossSchedule((state) => {
       engineRef.current?.setWorldBossScheduleState(state);
     });
+    const unsubForceReset = subscribeUserForceReset(uid, () => {
+      const activeUser = currentUserRef.current;
+      if (!activeUser || activeUser.uid !== uid) return;
+      setDeathSummary(null);
+      setActiveNpcModal(null);
+      setAdminPanelOpen(false);
+      setCollectionLogOpen(false);
+      setFriendsOpen(false);
+      setWorldOpen(false);
+      setIsSettingsOpen(false);
+      setPlayerContextMenu(null);
+      setActiveChatTab(null);
+      setWhisperTarget(null);
+      setCollectionToast(null);
+      setAnnouncementBanner(null);
+      setRoster([]);
+      const prevProf = accountProfileRef.current;
+      const zeroedProf: UserAccountProfile | null = prevProf
+        ? {
+            ...prevProf,
+            gold: 0,
+            bankGold: 0,
+            bankDepositedAtMs: 0,
+            bestFame: 0,
+            vaultSlotsUnlocked: 6,
+            vaultItems: new Array(10).fill(null),
+            housingTier: 1,
+            housingChest: new Array(16).fill(null),
+            housingUpgradeTargetTier: 0,
+            housingUpgradeCompletesAtMs: 0,
+            materials: createEmptyMaterials(),
+            professions: createDefaultProfessions(),
+            keyPouch: [null, null, null, null],
+            ownedPets: [],
+            petIncubators: [null, null, null, null],
+            equippedPetId: null,
+            petCollection: {},
+          }
+        : null;
+      accountProfileRef.current = zeroedProf;
+      setAccountProfile(zeroedProf);
+      engineRef.current?.forceResetToCharacterSelect();
+      setCloudError(
+        'Your account was reset by an admin. Create a new character to begin the tutorial!'
+      );
+      void Promise.allSettled([
+        ensureUserProfile(activeUser),
+        fetchUserCharacters(uid),
+      ]).then(([profRes, charsRes]) => {
+        if (currentUserRef.current?.uid !== uid) return;
+        if (charsRes.status === 'fulfilled') {
+          setRoster(charsRes.value);
+        }
+        if (profRes.status === 'fulfilled') {
+          const profile = profRes.value;
+          accountProfileRef.current = profile;
+          setAccountProfile(profile);
+          engineRef.current?.setAccountContext(
+            profile.bestFame,
+            profile.lastUsername,
+            profile.gold
+          );
+          engineRef.current?.setProfessions(profile.professions);
+          engineRef.current?.setHousingTier(profile.housingTier);
+          engineRef.current?.setEquippedPetId(profile.equippedPetId ?? null);
+        }
+      });
+    });
     const unsubFriends = subscribeFriends(uid, setFriends);
     const unsubFriendRequests = subscribeIncomingFriendRequests(uid, setPendingFriendRequests);
     const unsubSocialSettings = subscribeMySocialSettings(uid, setSocialSettings);
@@ -1037,6 +1198,13 @@ export default function App() {
               if (activeChatTabRef.current === null) {
                 markWorld = true;
               }
+            } else if (m.channel === 'collection') {
+              setCollectionTickerQueue((prev) =>
+                prev.length >= 12 ? [...prev.slice(-11), m] : [...prev, m]
+              );
+              if (activeChatTabRef.current !== 'world') {
+                markWorld = true;
+              }
             } else if (m.senderUid !== uid) {
               if (m.channel === 'world' && activeChatTabRef.current !== 'world') markWorld = true;
               if (m.channel === 'trade' && activeChatTabRef.current !== 'trade') markTrade = true;
@@ -1057,6 +1225,7 @@ export default function App() {
     return () => {
       unsubWorldPlayers();
       unsubWorldBoss();
+      unsubForceReset();
       unsubFriends();
       unsubFriendRequests();
       unsubSocialSettings();
@@ -1066,6 +1235,8 @@ export default function App() {
       unsubTrades();
       unsubWhispers();
       unsubGlobalChat();
+      instanceUnsubRef.current?.();
+      instanceUnsubRef.current = null;
     };
   }, [user?.uid, chatSessionStartMs]);
 
@@ -1439,7 +1610,7 @@ export default function App() {
               );
             }
           },
-          onPetEggAcquired: (petId) => {
+          onPetEggAcquired: (petId, meta) => {
             const activeUser = currentUserRef.current;
             const pet = getPetDef(petId);
             if (!activeUser || !pet) return;
@@ -1451,14 +1622,24 @@ export default function App() {
                   return next;
                 });
                 if (res.isNew) {
+                  const chanceLabel = meta?.chanceLabel ?? getDefaultEggOddsLabel(petId);
+                  const sourceText = meta?.sourceName ? ` from ${meta.sourceName}` : '';
+                  const playerName = hudRef.current.username || 'Player';
                   retroAudio.playLevelUp();
                   showCollectionToast({
                     kind: 'egg',
                     title: 'Collection Log',
-                    subtitle: `New slot: ${pet.eggName}`,
+                    subtitle: `New slot: ${pet.eggName} (${chanceLabel})`,
                     spriteId: pet.eggSpriteId,
                     accentColor: '#4ade80',
                   });
+                  void sendChatMessage({
+                    channel: 'collection',
+                    senderUid: activeUser.uid,
+                    senderName: playerName,
+                    senderRole: getUserRole(activeUser),
+                    text: `${playerName} unlocked [[item:${pet.eggItemId}]]${sourceText} (Drop chance: ${chanceLabel})!`,
+                  }).catch(() => {});
                 }
               })
               .catch((err) => console.error('Failed recording pet collection egg:', err));
@@ -1552,6 +1733,34 @@ export default function App() {
         onWorldEvent: (ev) => {
           multiplayerRef.current?.broadcastWorldEvent(ev);
         },
+        onWorldBossLiveSync: (partial) => {
+          void syncWorldBossLiveState(partial).catch(() => {});
+        },
+        onInstanceSync: (mapId, state) => {
+          void updateInstanceState(mapId, state).catch(() => {});
+        },
+        onInstanceEnter: (mapId) => {
+          instanceUnsubRef.current?.();
+          instanceUnsubRef.current = null;
+          if (mapId) {
+            instanceUnsubRef.current = subscribeInstanceState(mapId, (st) => {
+              engineRef.current?.applySharedInstanceState(mapId, st);
+            });
+          }
+        },
+        onWorldBossDefeatedWorldChat: (bossName, arenaPlayerCount) => {
+          const activeUser = currentUserRef.current;
+          if (!activeUser) return;
+          const count = Math.max(1, Math.round(arenaPlayerCount));
+          const playerLabel = count === 1 ? '1 player' : `${count} players`;
+          void sendChatMessage({
+            channel: 'world',
+            senderUid: activeUser.uid,
+            senderName: 'World Boss',
+            senderRole: 'player',
+            text: `${bossName} has been defeated successfully by ${playerLabel}!`,
+          }).catch(() => {});
+        },
       }
     );
     engineRef.current = engine;
@@ -1628,6 +1837,20 @@ export default function App() {
         return;
       }
       if (isTypingTarget(e.target)) return;
+      if (e.key === 'Enter') {
+        if (
+          hudRef.current.phase === 'PLAYING' &&
+          !isSettingsOpenRef.current &&
+          !friendsOpenRef.current &&
+          !worldOpenRef.current
+        ) {
+          e.preventDefault();
+          engine.clearInputs();
+          setActiveChatTab((prev) => prev ?? 'world');
+          setChatFocusSignal((s) => s + 1);
+        }
+        return;
+      }
       if (e.key === 'Tab') {
         if (
           hudRef.current.phase === 'PLAYING' &&
@@ -1670,11 +1893,22 @@ export default function App() {
       setTabListOpen(false);
     };
     const onUnlockAudio = () => retroAudio.unlock();
+    const onWindowMouseMove = (e: MouseEvent) => {
+      const c = canvasRef.current;
+      if (!c) return;
+      const rect = c.getBoundingClientRect();
+      engine.handleMouseMove(e.clientX - rect.left, e.clientY - rect.top);
+    };
+    const onWindowMouseUp = (e: MouseEvent) => {
+      engine.handleMouseUp(e.button);
+    };
 
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
     window.addEventListener('pointerdown', onUnlockAudio);
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
 
     let rafId = 0;
     let lastTime = performance.now();
@@ -1769,6 +2003,8 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('pointerdown', onUnlockAudio);
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
     };
   }, []);
 
@@ -2130,6 +2366,34 @@ export default function App() {
     if (!isAdminAccount(currentUserRef.current)) return;
     engineRef.current?.adminAddFame(amount);
   }, []);
+  const handleAdminResetPlayerAccount = useCallback(
+    async (
+      target: { uid: string; username: string },
+      options: { wipeProfile: boolean }
+    ) => {
+      const activeUser = currentUserRef.current;
+      if (!activeUser || !isAdminAccount(activeUser)) return;
+      if (target.uid === activeUser.uid) {
+        engineRef.current?.notifyAction('Cannot live-reset your own admin account here.', '#f87171');
+        return;
+      }
+      try {
+        const res = await adminResetPlayerAccount(target.uid, options);
+        retroAudio.playLevelUp();
+        engineRef.current?.notifyAction(
+          `Reset ${target.username}: ${res.deletedCharacters} char(s) wiped${res.wipedProfile ? ' + profile reset' : ''} & kicked live!`,
+          '#fbbf24'
+        );
+      } catch (err) {
+        console.error('Failed resetting player account:', err);
+        engineRef.current?.notifyAction(
+          err instanceof Error ? err.message : 'Failed to reset player account',
+          '#ef4444'
+        );
+      }
+    },
+    []
+  );
   const handleAdminSetHousingTier = useCallback(async (tier: number) => {
     const activeUser = currentUserRef.current;
     if (!activeUser || !isAdminAccount(activeUser)) return;
@@ -2223,9 +2487,40 @@ export default function App() {
       engineRef.current?.notifyAction('Failed to reset account', '#ef4444');
     }
   }, []);
-  const handleAdminWarpToBeachGate = useCallback(() => {
+  const handleAdminWarpToBeachGate = useCallback((bossId?: WorldBossId) => {
     if (!isAdminAccount(currentUserRef.current)) return;
-    engineRef.current?.adminTeleportToBeachGate();
+    engineRef.current?.adminTeleportToBeachGate(bossId ?? 'kraken');
+  }, []);
+  const handleAdminForceWorldBoss = useCallback((bossId: WorldBossId | 'RANDOM') => {
+    if (!isAdminAccount(currentUserRef.current)) return;
+    const nextId =
+      bossId === 'RANDOM'
+        ? pickRandomWorldBossId(hudRef.current.worldBoss.activeBossId)
+        : bossId;
+    const now = Date.now();
+    void updateWorldBossSchedule({
+      overrideMode: 'BRIDGE_OPEN',
+      activeBossId: nextId,
+      cycleKey: `ov_${now}_BRIDGE_OPEN`,
+      lastCycleKey: `ov_${now}_BRIDGE_OPEN`,
+      phaseStartedAtMs: now,
+      phaseEndsAtMs: now + 10 * 60 * 1000,
+      arenaLocked: true,
+      arenaCountdownEndsAtMs: 0,
+      bossSpawned: false,
+      bossDefeated: false,
+      defeatedMinionIds: [],
+      entranceClosed: false,
+      entranceClosesAtMs: 0,
+      arenaOpensAtMs: 0,
+      arenaLocksAtMs: 0,
+      arenaStage: 'minions',
+    });
+    engineRef.current?.adminForceWorldBoss(nextId);
+  }, []);
+  const handleAdminEquipGodGear = useCallback(() => {
+    if (!isAdminAccount(currentUserRef.current)) return;
+    engineRef.current?.adminEquipGodGear();
   }, []);
   const handleAdminWorldBossAction = useCallback(
     (mode: 'AUTO' | 'GATE_WAIT' | 'BRIDGE_OPEN' | 'ARENA_COUNTDOWN') => {
@@ -2237,24 +2532,60 @@ export default function App() {
       } else if (mode === 'GATE_WAIT') {
         void updateWorldBossSchedule({
           overrideMode: 'GATE_WAIT',
+          cycleKey: `ov_${now}_GATE_WAIT`,
+          lastCycleKey: `ov_${now}_GATE_WAIT`,
           phaseStartedAtMs: now,
           phaseEndsAtMs: now + 5 * 60 * 1000,
+          arenaLocked: true,
+          arenaCountdownEndsAtMs: 0,
+          bossSpawned: false,
+          bossDefeated: false,
+          defeatedMinionIds: [],
+          entranceClosed: false,
+          entranceClosesAtMs: 0,
+          arenaOpensAtMs: 0,
+          arenaLocksAtMs: 0,
+          arenaStage: 'minions',
         });
         engineRef.current?.resetWorldBossInstance(true);
         engineRef.current?.notifyAction('Started 5m World Boss Gate Wait!', '#facc15');
       } else if (mode === 'BRIDGE_OPEN') {
         void updateWorldBossSchedule({
           overrideMode: 'BRIDGE_OPEN',
+          cycleKey: `ov_${now}_BRIDGE_OPEN`,
+          lastCycleKey: `ov_${now}_BRIDGE_OPEN`,
           phaseStartedAtMs: now,
           phaseEndsAtMs: now + 10 * 60 * 1000,
+          arenaLocked: true,
+          arenaCountdownEndsAtMs: 0,
+          bossSpawned: false,
+          bossDefeated: false,
+          defeatedMinionIds: [],
+          entranceClosed: false,
+          entranceClosesAtMs: 0,
+          arenaOpensAtMs: 0,
+          arenaLocksAtMs: 0,
+          arenaStage: 'minions',
         });
         engineRef.current?.resetWorldBossInstance(true);
         engineRef.current?.notifyAction('World Boss Gate OPENED!', '#38bdf8');
       } else if (mode === 'ARENA_COUNTDOWN') {
         void updateWorldBossSchedule({
           overrideMode: 'BRIDGE_OPEN',
+          cycleKey: `ov_${now}_BRIDGE_OPEN`,
+          lastCycleKey: `ov_${now}_BRIDGE_OPEN`,
           phaseStartedAtMs: now,
           phaseEndsAtMs: now + 10 * 60 * 1000,
+          arenaLocked: false,
+          arenaCountdownEndsAtMs: now + 15_000,
+          bossSpawned: false,
+          bossDefeated: false,
+          defeatedMinionIds: [],
+          entranceClosed: false,
+          entranceClosesAtMs: 0,
+          arenaOpensAtMs: 0,
+          arenaLocksAtMs: now + 15_000,
+          arenaStage: 'open_rush',
         });
         engineRef.current?.adminStartWorldBossArenaCountdown();
       }
@@ -2298,7 +2629,6 @@ export default function App() {
             );
           }}
           onMouseUp={(e) => engineRef.current?.handleMouseUp(e.button)}
-          onMouseLeave={() => engineRef.current?.handleMouseUp(0)}
           onContextMenu={(e) => {
             e.preventDefault();
             if (!user || hud.phase !== 'PLAYING') {
@@ -2534,17 +2864,84 @@ export default function App() {
               </button>
 
               {inMyPartyOrRaid && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPlayerContextMenu(null);
-                    teleportToPlayerByUid(target.uid, target.username);
-                  }}
-                  className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-sky-200 hover:bg-sky-950/70 border border-transparent hover:border-sky-500/60 cursor-pointer"
-                >
-                  <Navigation className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                  <span>Teleport to Player</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlayerContextMenu(null);
+                      teleportToPlayerByUid(target.uid, target.username);
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-sky-200 hover:bg-sky-950/70 border border-transparent hover:border-sky-500/60 cursor-pointer"
+                  >
+                    <Navigation className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>Teleport to Player</span>
+                  </button>
+                  {(() => {
+                    const managedGroup =
+                      (partyGroup &&
+                      partyGroup.leaderUid === user.uid &&
+                      partyGroup.members.some((m) => m.uid === target.uid)
+                        ? partyGroup
+                        : null) ||
+                      (raidGroup &&
+                      raidGroup.leaderUid === user.uid &&
+                      raidGroup.members.some((m) => m.uid === target.uid)
+                        ? raidGroup
+                        : null);
+                    if (!managedGroup) return null;
+                    const isRaidGrp = managedGroup.type === 'raid';
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlayerContextMenu(null);
+                            void transferGroupLeader(managedGroup.id, user.uid, target.uid)
+                              .then(() =>
+                                engineRef.current?.notifyAction(
+                                  `${target.username} is now ${isRaidGrp ? 'Raid' : 'Party'} Leader!`,
+                                  '#fbbf24'
+                                )
+                              )
+                              .catch((err) =>
+                                engineRef.current?.notifyAction(
+                                  err instanceof Error ? err.message : 'Transfer failed',
+                                  '#f87171'
+                                )
+                              );
+                          }}
+                          className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-amber-200 hover:bg-amber-950/70 border border-transparent hover:border-amber-500/60 cursor-pointer"
+                        >
+                          <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span>{isRaidGrp ? 'Make Raid Leader' : 'Make Party Leader'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlayerContextMenu(null);
+                            void kickGroupMember(managedGroup.id, user.uid, target.uid)
+                              .then(() =>
+                                engineRef.current?.notifyAction(
+                                  `Kicked ${target.username} from ${isRaidGrp ? 'Raid' : 'Party'}.`,
+                                  '#f87171'
+                                )
+                              )
+                              .catch((err) =>
+                                engineRef.current?.notifyAction(
+                                  err instanceof Error ? err.message : 'Kick failed',
+                                  '#f87171'
+                                )
+                              );
+                          }}
+                          className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-rose-200 hover:bg-rose-950/70 border border-transparent hover:border-rose-500/60 cursor-pointer"
+                        >
+                          <UserMinus className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                          <span>{isRaidGrp ? 'Kick from Raid' : 'Kick from Party'}</span>
+                        </button>
+                      </>
+                    );
+                  })()}
+                </>
               )}
             </div>
           );
@@ -2644,6 +3041,36 @@ export default function App() {
                 '#94a3b8'
               );
             }}
+            onMakeLeader={async (group, member) => {
+              if (!user) return;
+              try {
+                await transferGroupLeader(group.id, user.uid, member.uid);
+                engineRef.current?.notifyAction(
+                  `${member.username} is now ${group.type === 'raid' ? 'Raid' : 'Party'} Leader!`,
+                  '#fbbf24'
+                );
+              } catch (err) {
+                engineRef.current?.notifyAction(
+                  err instanceof Error ? err.message : 'Failed to transfer leader',
+                  '#f87171'
+                );
+              }
+            }}
+            onKickMember={async (group, member) => {
+              if (!user) return;
+              try {
+                await kickGroupMember(group.id, user.uid, member.uid);
+                engineRef.current?.notifyAction(
+                  `Kicked ${member.username} from ${group.type === 'raid' ? 'Raid' : 'Party'}.`,
+                  '#f87171'
+                );
+              } catch (err) {
+                engineRef.current?.notifyAction(
+                  err instanceof Error ? err.message : 'Failed to kick member',
+                  '#f87171'
+                );
+              }
+            }}
           />
         )}
 
@@ -2665,7 +3092,11 @@ export default function App() {
           <div
             className={`absolute top-3 right-3 z-20 px-3 py-1.5 border text-[11px] font-mono font-bold tabular-nums shadow-lg pointer-events-none select-none flex items-center gap-2 ${
               hud.worldBoss.gateOpen
-                ? 'bg-[#081a24]/92 border-cyan-400/80 text-cyan-200'
+                ? hud.worldBoss.activeBossId === 'iron_golem'
+                  ? 'bg-[#211608]/92 border-amber-400/80 text-amber-200'
+                  : hud.worldBoss.activeBossId === 'giant_spider'
+                  ? 'bg-[#081f16]/92 border-emerald-400/80 text-emerald-200'
+                  : 'bg-[#081a24]/92 border-cyan-400/80 text-cyan-200'
                 : hud.worldBoss.phase === 'ARENA_COUNTDOWN'
                 ? 'bg-[#1f1024]/92 border-amber-400/80 text-amber-200'
                 : 'bg-[#090b10]/88 border-purple-500/60 text-purple-200'
@@ -2674,7 +3105,11 @@ export default function App() {
             <span
               className={`w-2 h-2 rounded-full ${
                 hud.worldBoss.gateOpen
-                  ? 'bg-cyan-300 animate-pulse'
+                  ? hud.worldBoss.activeBossId === 'iron_golem'
+                    ? 'bg-amber-300 animate-pulse'
+                    : hud.worldBoss.activeBossId === 'giant_spider'
+                    ? 'bg-emerald-300 animate-pulse'
+                    : 'bg-cyan-300 animate-pulse'
                   : hud.worldBoss.phase === 'ARENA_COUNTDOWN'
                   ? 'bg-amber-300 animate-pulse'
                   : 'bg-purple-400'
@@ -2682,18 +3117,34 @@ export default function App() {
             />
             <span>
               {hud.worldBoss.phase === 'ARENA_COUNTDOWN'
-                ? `World boss spawns in: ${hud.worldBoss.arenaCountdownSec}s`
+                ? `${hud.worldBoss.bossName} spawns in: ${hud.worldBoss.arenaCountdownSec}s`
                 : hud.worldBoss.timerLabel}
             </span>
           </div>
         )}
 
-        {/* World Boss HP Bar (shown while fighting Abyssal Kraken) */}
+        {/* World Boss HP Bar (shown while fighting active World Boss) */}
         {user && hud.phase === 'PLAYING' && hud.worldBoss.showBossBar && (
-          <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 w-[420px] max-w-[calc(100vw-80px)] pointer-events-none select-none">
-            <div className="bg-[#090b12]/92 border-2 border-purple-500/80 px-3 py-1.5 shadow-2xl">
-              <div className="flex items-center justify-between text-[11px] font-mono font-bold mb-1">
-                <span className="text-fuchsia-200 tracking-wider uppercase flex items-center gap-2">
+          <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 w-[440px] max-w-[calc(100vw-80px)] pointer-events-none select-none">
+            <div
+              className={`bg-[#090b12]/92 border-2 px-3 py-1.5 shadow-2xl ${
+                hud.worldBoss.activeBossId === 'iron_golem'
+                  ? 'border-amber-500/85'
+                  : hud.worldBoss.activeBossId === 'giant_spider'
+                  ? 'border-emerald-500/85'
+                  : 'border-purple-500/80'
+              }`}
+            >
+              <div className="flex items-center justify-between text-[11px] font-mono font-bold mb-1 gap-2">
+                <span
+                  className={`tracking-wider uppercase flex items-center gap-1.5 flex-wrap ${
+                    hud.worldBoss.activeBossId === 'iron_golem'
+                      ? 'text-amber-200'
+                      : hud.worldBoss.activeBossId === 'giant_spider'
+                      ? 'text-emerald-200'
+                      : 'text-fuchsia-200'
+                  }`}
+                >
                   <span>{hud.worldBoss.bossName}</span>
                   {hud.worldBoss.phase === 'FIGHT_DAZED' && (
                     <span className="px-1.5 py-0.5 bg-amber-500/25 border border-amber-400 text-amber-300 text-[10px]">
@@ -2705,18 +3156,41 @@ export default function App() {
                       SUBMERGED · {hud.worldBoss.miniOctopusesLeft} MINI LEFT
                     </span>
                   )}
+                  {hud.worldBoss.phase === 'FIGHT_SHIELDED' && (
+                    <span className="px-1.5 py-0.5 bg-slate-500/25 border border-slate-300 text-slate-100 text-[10px]">
+                      {hud.worldBoss.minionStatusLabel || 'SHIELDED'}
+                    </span>
+                  )}
+                  {hud.worldBoss.phase === 'FIGHT_ENRAGED' && (
+                    <span className="px-1.5 py-0.5 bg-red-600/30 border border-red-400 text-red-200 text-[10px]">
+                      ENRAGED
+                    </span>
+                  )}
+                  {hud.worldBoss.phase === 'FIGHT_NORMAL' && hud.worldBoss.minionStatusLabel && (
+                    <span className="px-1.5 py-0.5 bg-amber-500/20 border border-amber-400/70 text-amber-200 text-[10px]">
+                      {hud.worldBoss.minionStatusLabel}
+                    </span>
+                  )}
                 </span>
-                <span className="text-slate-100 tabular-nums">
+                <span className="text-slate-100 tabular-nums shrink-0">
                   {hud.worldBoss.bossHp.toLocaleString()} / {hud.worldBoss.bossMaxHp.toLocaleString()}
                 </span>
               </div>
-              <div className="w-full h-3 bg-[#1a1026] border border-purple-900 overflow-hidden">
+              <div className="w-full h-3 bg-[#14101a] border border-slate-800 overflow-hidden">
                 <div
                   className={`h-full transition-[width] duration-100 ${
                     hud.worldBoss.phase === 'FIGHT_DAZED'
                       ? 'bg-gradient-to-r from-amber-500 via-yellow-400 to-orange-400'
                       : hud.worldBoss.phase === 'FIGHT_SUBMERGED'
                       ? 'bg-gradient-to-r from-cyan-600 via-sky-400 to-indigo-500'
+                      : hud.worldBoss.phase === 'FIGHT_SHIELDED'
+                      ? 'bg-gradient-to-r from-slate-500 via-amber-400 to-slate-400'
+                      : hud.worldBoss.phase === 'FIGHT_ENRAGED'
+                      ? 'bg-gradient-to-r from-red-700 via-orange-500 to-rose-500'
+                      : hud.worldBoss.activeBossId === 'iron_golem'
+                      ? 'bg-gradient-to-r from-amber-600 via-orange-500 to-yellow-500'
+                      : hud.worldBoss.activeBossId === 'giant_spider'
+                      ? 'bg-gradient-to-r from-emerald-600 via-lime-500 to-teal-500'
                       : 'bg-gradient-to-r from-rose-600 via-fuchsia-500 to-purple-500'
                   }`}
                   style={{
@@ -2731,6 +3205,22 @@ export default function App() {
                 />
               </div>
             </div>
+          </div>
+        )}
+
+        {/* Status Effect Indicators (Poisoned / Webbed) */}
+        {user && hud.phase === 'PLAYING' && (hud.webbed || hud.poisoned) && (
+          <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 pointer-events-none select-none">
+            {hud.poisoned && (
+              <div className="px-3 py-1 bg-lime-950/80 border border-lime-400/80 text-lime-200 text-[11px] font-mono font-bold tracking-wider uppercase shadow-lg tabular-nums">
+                POISONED · {hud.poisonSeconds ?? 0}s
+              </div>
+            )}
+            {hud.webbed && (
+              <div className="px-3 py-1 bg-[#f1f5f9]/15 backdrop-blur-sm border border-slate-200/75 text-slate-100 text-[11px] font-mono font-bold tracking-wider uppercase shadow-lg">
+                WEBBED · SLOWED
+              </div>
+            )}
           </div>
         )}
 
@@ -2753,6 +3243,7 @@ export default function App() {
             onSpawnBag={handleAdminSpawnBag}
             onTeleport={handleAdminTeleport}
             onTeleportToPlayer={handleAdminTeleportToPlayer}
+            onResetPlayerAccount={handleAdminResetPlayerAccount}
             onAdjustGold={handleAdminAdjustGold}
             onAddFame={handleAdminAddFame}
             onSetHousingTier={handleAdminSetHousingTier}
@@ -2763,7 +3254,9 @@ export default function App() {
             onResetProfessions={handleAdminResetProfessions}
             onWarpToBeachGate={handleAdminWarpToBeachGate}
             onWorldBossAction={handleAdminWorldBossAction}
+            onForceWorldBoss={handleAdminForceWorldBoss}
             onInstantHatchEggs={handleAdminInstantHatchEggs}
+            onEquipGodGear={handleAdminEquipGodGear}
           />
         )}
 
@@ -2783,6 +3276,30 @@ export default function App() {
             >
               {hud.nearbyInteractable.prompt}
             </button>
+          </div>
+        )}
+
+        {/* Global Rolling Collection Log Unlock Ticker (smooth CSS transform, distinct from Admin Announcement) */}
+        {user && hud.phase === 'PLAYING' && activeCollectionTicker && (
+          <div
+            key={activeCollectionTicker.id}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute top-0 left-0 right-0 z-25 pointer-events-none select-none overflow-hidden bg-[#061812]/82 border-b border-emerald-500/45 py-1"
+          >
+            <div
+              className="collection-ticker-track font-mono text-[11px] font-semibold text-emerald-100 gap-2"
+              onAnimationEnd={() => setCollectionTickerQueue((prev) => prev.slice(1))}
+            >
+              <BookOpen className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              <span className="text-emerald-300 font-bold tracking-wide">COLLECTION LOG</span>
+              <span className="text-emerald-500">·</span>
+              <span>
+                {activeCollectionTicker.text.replace(/\[\[item:([a-zA-Z0-9_]+)\]\]/g, (_m, id: string) => {
+                  const it = getItem(id);
+                  return it ? `${it.name} [${it.tier}]` : id;
+                })}
+              </span>
+            </div>
           </div>
         )}
 
@@ -2814,11 +3331,17 @@ export default function App() {
           </div>
         )}
 
+        {/* Collapsible Right-Side Quest Log (always shows Quest Log (x/3)) */}
+        {user && hud.phase === 'PLAYING' && (
+          <QuestLog questState={hud.questState} />
+        )}
+
         {/* Bottom-Left Toggleable 5-Tab ChatBox */}
         {user && hud.phase === 'PLAYING' && (
           <ChatBox
             key={user.uid}
             activeTab={activeChatTab}
+            focusSignal={chatFocusSignal}
             onToggleTab={(tab) => {
               setActiveChatTab((prev) => {
                 const next = prev === tab ? null : tab;
@@ -2863,6 +3386,8 @@ export default function App() {
             }}
             onSendWhisper={sendVerifiedWhisper}
             onSlashCommand={handleSlashCommand}
+            pendingLinkItem={pendingLinkItem}
+            onConsumePendingLink={handleConsumePendingLink}
           />
         )}
 
@@ -2909,11 +3434,11 @@ export default function App() {
             <button
               type="button"
               onClick={() => setCollectionLogOpen((v) => !v)}
-              className="h-[26px] px-2.5 bg-[#090b10]/78 border border-emerald-400/35 hover:border-emerald-300 flex items-center text-[12px] font-mono font-bold text-[#4ade80] tabular-nums cursor-pointer transition-colors"
+              className="h-[26px] px-2.5 bg-[#090b10]/78 border border-emerald-400/35 hover:border-emerald-300 inline-flex items-center justify-center text-[12px] leading-none font-mono font-bold text-[#4ade80] tabular-nums relative top-[1px] cursor-pointer transition-colors"
             >
               COLLECTION LOG
             </button>
-            <div className="h-[26px] px-2.5 bg-[#090b10]/78 border border-white/12 flex items-center text-[12px] font-mono font-bold text-[#38bdf8] tabular-nums pointer-events-none">
+            <div className="h-[26px] px-2.5 bg-[#090b10]/78 border border-white/12 inline-flex items-center justify-center text-[12px] leading-none font-mono font-bold text-[#38bdf8] tabular-nums pointer-events-none">
               {formatWorldClock(clockMs, useLocalTime)}
             </div>
           </div>
@@ -3041,6 +3566,8 @@ export default function App() {
           }
           onDropKeyPouch={(pouchIdx) => engineRef.current?.dropKeyPouchSlot(pouchIdx)}
           onStoreAllKeys={() => engineRef.current?.storeAllInventoryKeysInPouch() ?? 0}
+          chatOpen={activeChatTab !== null}
+          onLinkItemToChat={handleLinkItemToChat}
           onUnequipPet={() => {
             if (!user) return;
             void setEquippedPet(user.uid, null)
@@ -3309,6 +3836,31 @@ export default function App() {
           onCancel={async () => {
             await cancelTradeSession(activeTrade.id);
           }}
+        />
+      )}
+
+      {/* Tutorial & Nexus Quest NPC Dialog */}
+      {user && (
+        <QuestDialogModal
+          isOpen={
+            activeNpcModal === 'quest_tutorial_start' ||
+            activeNpcModal === 'quest_nexus_turnin'
+          }
+          mode={activeNpcModal === 'quest_nexus_turnin' ? 'turnin' : 'start'}
+          questId={TUTORIAL_QUEST_ID}
+          classId={hud.classId}
+          level={hud.level}
+          prestiged={Boolean(hud.prestiged)}
+          tutorialCleared={hud.tutorialCleared}
+          equipment={hud.equipment}
+          questState={hud.questState}
+          onAccept={(questId) => {
+            engineRef.current?.acceptQuest(questId);
+          }}
+          onClaim={(questId, choices) => {
+            engineRef.current?.claimQuestReward(questId, choices);
+          }}
+          onClose={() => setActiveNpcModal(null)}
         />
       )}
 
@@ -3694,6 +4246,17 @@ export default function App() {
                 spriteId: hatchedDef.spriteId,
                 accentColor: res.isNewHatch ? '#4ade80' : '#f472b6',
               });
+              if (res.isNewHatch) {
+                const playerName = hudRef.current.username || 'Player';
+                const oddsLabel = getDefaultEggOddsLabel(hatchedDef.id);
+                void sendChatMessage({
+                  channel: 'collection',
+                  senderUid: user.uid,
+                  senderName: playerName,
+                  senderRole: getUserRole(user),
+                  text: `${playerName} hatched ${hatchedDef.name} (${hatchedDef.tierLabel}) from [[item:${hatchedDef.eggItemId}]] (${oddsLabel})!`,
+                }).catch(() => {});
+              }
             }
           }}
           onEquipPet={async (petId) => {
